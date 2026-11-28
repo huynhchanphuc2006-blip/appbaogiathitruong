@@ -4,9 +4,10 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 st.set_page_config(
-    page_title="VN Market Terminal - Bảng Giá Cổ Phiếu & Trái Phiếu",
+    page_title="VN Market & Crypto Terminal - Cổ Phiếu, Trái Phiếu & Coin",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -23,6 +24,9 @@ st.markdown(
 )
 
 
+# ==========================================
+# 1. MODULE DỮ LIỆU CỔ PHIẾU VIỆT NAM
+# ==========================================
 def generate_fallback_history(symbol: str, days: int = 90) -> pd.DataFrame:
   base_prices = {
       "VCB": 92.5,
@@ -30,19 +34,19 @@ def generate_fallback_history(symbol: str, days: int = 90) -> pd.DataFrame:
       "CTG": 35.8,
       "TCB": 24.5,
       "MBB": 25.1,
-      "FPT": 136.0,
+      "FPT": 44.6,
       "MWG": 64.5,
       "PNJ": 98.0,
-      "HPG": 27.4,
+      "HPG": 19.9,
       "HSG": 20.8,
       "SSI": 26.5,
       "VND": 15.2,
       "VCI": 34.8,
       "VNM": 66.2,
-      "MSN": 74.5,
+      "MSN": 68.5,
       "VIC": 41.2,
       "VHM": 43.0,
-      "GAS": 71.5,
+      "GAS": 68.0,
   }
   seed = sum(ord(c) for c in symbol)
   rng = np.random.default_rng(seed)
@@ -68,7 +72,6 @@ def generate_fallback_history(symbol: str, days: int = 90) -> pd.DataFrame:
 
 @st.cache_data(ttl=120)
 def fetch_vndirect_history(symbol: str, days: int = 90) -> pd.DataFrame | None:
-  """Lấy dữ liệu OHLCV thực tế từ VNDirect DChart API"""
   end_ts = int(datetime.now().timestamp())
   start_ts = int((datetime.now() - timedelta(days=days + 20)).timestamp())
   url = (
@@ -134,6 +137,114 @@ def get_watchlist_quotes(symbols: list):
   return pd.DataFrame(data), is_demo_any
 
 
+# ==========================================
+# 2. MODULE DỮ LIỆU CRYPTO TỪ TRADINGVIEW
+# ==========================================
+def rating_label(score: float | None) -> str:
+  if score is None:
+    return "Trung lập"
+  if score >= 0.5:
+    return "🟢 Mua mạnh"
+  if score >= 0.1:
+    return "🟢 Mua"
+  if score <= -0.5:
+    return "🔴 Bán mạnh"
+  if score <= -0.1:
+    return "🔴 Bán"
+  return "🟡 Trung lập"
+
+
+@st.cache_data(ttl=30)
+def fetch_tradingview_crypto(coins: list) -> pd.DataFrame:
+  """
+    Gọi trực tiếp TradingView Scanner API (/crypto/scan) để lấy giá, % thay đổi 24h,
+    high/low, volume và tín hiệu kỹ thuật theo thời gian thực.
+    """
+  tickers = [f"BINANCE:{c.upper()}USDT" for c in coins]
+  url = "https://scanner.tradingview.com/crypto/scan"
+  payload = {
+      "symbols": {"tickers": tickers, "query": {"types": []}},
+      "columns": [
+          "name",
+          "close",
+          "change",
+          "change_abs",
+          "high",
+          "low",
+          "volume",
+          "Recommend.All",
+      ],
+  }
+  headers = {
+      "User-Agent": "Mozilla/5.0",
+      "Content-Type": "application/json",
+      "Origin": "https://www.tradingview.com",
+      "Referer": "https://www.tradingview.com/",
+  }
+
+  try:
+    resp = requests.post(url, json=payload, headers=headers, timeout=10)
+    resp.raise_for_status()
+    result = resp.json()
+    rows = []
+    for item in result.get("data", []):
+      d = item.get("d", [])
+      if len(d) >= 8 and d[1] is not None:
+        raw_name = str(d[0]).replace("USDT", "")
+        price = float(d[1])
+        pct = float(d[2]) if d[2] is not None else 0.0
+        chg = float(d[3]) if d[3] is not None else 0.0
+        high = float(d[4]) if d[4] is not None else price
+        low = float(d[5]) if d[5] is not None else price
+        vol = float(d[6]) if d[6] is not None else 0.0
+        rec = d[7]
+
+        rows.append({
+            "Coin": raw_name,
+            "Cặp GD": f"{raw_name}/USDT",
+            "Giá (USDT)": price,
+            "Biến động ($)": chg,
+            "% 24h": pct,
+            "Cao 24h": high,
+            "Thấp 24h": low,
+            "KL 24h": vol,
+            "Tín hiệu TV": rating_label(rec),
+        })
+    return pd.DataFrame(rows)
+  except Exception:
+    return pd.DataFrame()
+
+
+@st.cache_data(ttl=120)
+def fetch_crypto_ohlc(coin: str, days: int = 90) -> pd.DataFrame:
+  """Lấy nến lịch sử ngày (1D) của Crypto qua CryptoCompare public endpoint (không bị chặn IP Mỹ)"""
+  url = (
+      "https://min-api.cryptocompare.com/data/v2/histoday"
+      f"?fsym={coin.upper()}&tsym=USD&limit={days}"
+  )
+  try:
+    resp = requests.get(url, timeout=10)
+    resp.raise_for_status()
+    data = resp.json().get("Data", {}).get("Data", [])
+    if not data:
+      return pd.DataFrame()
+
+    df = pd.DataFrame({
+        "time": [datetime.fromtimestamp(int(x["time"])) for x in data],
+        "open": [float(x["open"]) for x in data],
+        "high": [float(x["high"]) for x in data],
+        "low": [float(x["low"]) for x in data],
+        "close": [float(x["close"]) for x in data],
+        "volume": [float(x["volumeto"]) for x in data],
+    })
+    return df
+  except Exception:
+    return pd.DataFrame()
+
+
+# ==========================================
+# 3. MODULE DỮ LIỆU TRÁI PHIẾU VIỆT NAM
+# ==========================================
 def get_bond_market_data():
   bonds = [
       {
@@ -200,210 +311,5 @@ def get_bond_market_data():
   return pd.DataFrame(bonds)
 
 
-with st.sidebar:
-  st.title("🇻🇳 VN Market Pro")
-  st.caption(f"Cập nhật lúc: {datetime.now().strftime('%H:%M:%S - %d/%m/%Y')}")
-
-  if st.button("🔄 Làm mới dữ liệu ngay", use_container_width=True):
-    st.cache_data.clear()
-    st.rerun()
-
-  st.divider()
-  st.subheader("📌 Danh mục theo dõi")
-  default_watchlist = ["VCB", "FPT", "HPG", "MWG", "TCB", "SSI", "VNM", "MSN"]
-  selected_watchlist = st.multiselect(
-      "Chọn các mã hiển thị trên bảng giá:",
-      options=[
-          "VCB",
-          "BID",
-          "CTG",
-          "TCB",
-          "MBB",
-          "FPT",
-          "MWG",
-          "PNJ",
-          "HPG",
-          "HSG",
-          "SSI",
-          "VND",
-          "VCI",
-          "VNM",
-          "MSN",
-          "VIC",
-          "VHM",
-          "GAS",
-      ],
-      default=default_watchlist,
-  )
-
-  st.divider()
-  st.subheader("🔔 Cảnh báo mục tiêu giá")
-  alert_symbol = st.selectbox(
-      "Chọn mã theo dõi",
-      options=selected_watchlist if selected_watchlist else ["SSI"],
-  )
-  target_price = st.number_input(
-      "Giá mục tiêu (nghìn VNĐ)", min_value=1.0, value=30.0, step=0.5
-  )
-  st.info(
-      f"Hệ thống sẽ đánh dấu nổi bật khi **{alert_symbol}** chạm mốc"
-      f" **{target_price:,.2f}**."
-  )
-
-st.title("📊 Hệ Thống Theo Dõi Giá Cổ Phiếu & Trái Phiếu Việt Nam")
-
-col1, col2, col3, col4 = st.columns(4)
-with col1:
-  st.metric(
-      label="VN-INDEX (Tham chiếu)", value="1,285.40", delta="+8.25 (+0.65%)"
-  )
-with col2:
-  st.metric(label="VN30-INDEX", value="1,342.15", delta="+11.40 (+0.86%)")
-with col3:
-  st.metric(label="HNX-INDEX", value="238.90", delta="-0.45 (-0.19%)")
-with col4:
-  st.metric(label="Lợi suất TPCP 10Y", value="2.92%", delta="+0.03%")
-
-st.markdown("---")
-
-tab_stock, tab_bond = st.tabs([
-    "📈 THỊ TRƯỜNG CỔ PHIẾU (HOSE / HNX)",
-    "📜 THỊ TRƯỜNG TRÁI PHIẾU (CHÍNH PHỦ & DN)",
-])
-
-with tab_stock:
-  col_table, col_chart = st.columns([1.1, 1.3])
-
-  with col_table:
-    st.subheader("Bảng Giá Trực Tuyến (Đơn vị: Nghìn VNĐ)")
-    if selected_watchlist:
-      df_quotes, is_demo = get_watchlist_quotes(selected_watchlist)
-      if is_demo:
-        st.caption(
-            "ℹ️ Đang dùng dữ liệu mô phỏng dự phòng cho một số/toàn bộ mã."
-        )
-
-      if not df_quotes.empty:
-        alert_row = df_quotes[df_quotes["Mã CK"] == alert_symbol]
-        if not alert_row.empty:
-          curr_p = alert_row.iloc[0]["Giá Khớp"]
-          if curr_p >= target_price:
-            st.success(
-                f"🎯 CẢNH BÁO: Mã **{alert_symbol}** đã đạt giá **{curr_p}**"
-                f" (Mục tiêu: {target_price})!"
-            )
-
-        def color_change(val):
-          if val > 0:
-            return "color: #00C805; font-weight: bold;"
-          elif val < 0:
-            return "color: #FF3B30; font-weight: bold;"
-          return "color: #FFD60A;"
-
-        styled_df = df_quotes.style.map(
-            color_change, subset=["Thay đổi", "% Thay đổi"]
-        ).format({
-            "Giá Khớp": "{:.2f}",
-            "Thay đổi": "{:+.2f}",
-            "% Thay đổi": "{:+.2f}%",
-            "Cao nhất": "{:.2f}",
-            "Thấp nhất": "{:.2f}",
-            "Khối lượng": "{:,}",
-        })
-        st.dataframe(
-            styled_df, use_container_width=True, height=420, hide_index=True
-        )
-    else:
-      st.info("Vui lòng chọn ít nhất 1 mã cổ phiếu ở thanh bên trái.")
-
-  with col_chart:
-    st.subheader("Biểu Đồ Phân Tích Kỹ Thuật")
-    c_sym, c_days = st.columns([1, 1])
-    with c_sym:
-      chart_symbol = st.selectbox(
-          "Chọn mã xem biểu đồ:",
-          options=selected_watchlist if selected_watchlist else ["SSI"],
-      )
-    with c_days:
-      timeframe = st.selectbox(
-          "Khung thời gian:",
-          options=[30, 90, 180, 365],
-          index=1,
-          format_func=lambda x: f"{x} ngày gần nhất",
-      )
-
-    df_hist, _ = get_stock_history(chart_symbol, days=timeframe)
-    if not df_hist.empty:
-      fig = go.Figure(
-          data=[
-              go.Candlestick(
-                  x=df_hist["time"],
-                  open=df_hist["open"],
-                  high=df_hist["high"],
-                  low=df_hist["low"],
-                  close=df_hist["close"],
-                  increasing_line_color="#00C805",
-                  decreasing_line_color="#FF3B30",
-                  name=chart_symbol,
-              )
-          ]
-      )
-      fig.update_layout(
-          title=f"Biểu đồ nến Nhật - {chart_symbol}",
-          yaxis_title="Giá (Nghìn VNĐ)",
-          xaxis_rangeslider_visible=False,
-          template="plotly_dark",
-          height=400,
-          margin=dict(l=10, r=10, t=40, b=10),
-      )
-      st.plotly_chart(fig, use_container_width=True)
-
-with tab_bond:
-  st.subheader("Bảng Theo Dõi Trái Phiếu Chính Phủ & Doanh Nghiệp")
-  df_bonds = get_bond_market_data()
-
-  col_filter1, _ = st.columns([1, 2])
-  with col_filter1:
-    bond_type_filter = st.multiselect(
-        "Lọc theo nhóm phát hành:",
-        options=df_bonds["Loại"].unique(),
-        default=df_bonds["Loại"].unique(),
-    )
-
-  filtered_bonds = df_bonds[df_bonds["Loại"].isin(bond_type_filter)]
-  st.dataframe(
-      filtered_bonds.style.format({
-          "Lãi suất danh nghĩa (%)": "{:.2f}%",
-          "Lợi suất đáo hạn YTM (%)": "{:.2f}%",
-          "Mệnh giá (VNĐ)": "{:,.0f}",
-      }),
-      use_container_width=True,
-      hide_index=True,
-  )
-
-  st.markdown("#### 🧮 Công cụ ước tính dòng tiền Trái phiếu")
-  if not filtered_bonds.empty:
-    calc_col1, calc_col2, calc_col3 = st.columns(3)
-    with calc_col1:
-      selected_bond_code = st.selectbox(
-          "Chọn mã trái phiếu:", options=filtered_bonds["Mã TP"]
-      )
-    with calc_col2:
-      bond_qty = st.number_input(
-          "Số lượng trái phiếu nắm giữ:", min_value=1, value=100, step=10
-      )
-
-    bond_info = filtered_bonds[
-        filtered_bonds["Mã TP"] == selected_bond_code
-    ].iloc[0]
-    total_principal = bond_qty * bond_info["Mệnh giá (VNĐ)"]
-    annual_coupon = total_principal * (
-        bond_info["Lãi suất danh nghĩa (%)"] / 100
-    )
-
-    with calc_col3:
-      st.metric(
-          label=f"Tiền lãi nhận hàng năm ({bond_info['Tổ chức phát hành']})",
-          value=f"{annual_coupon:,.0f} VNĐ",
-          delta=f"Vốn gốc: {total_principal:,.0f} VNĐ",
-      )
+# ==========================================
+#
