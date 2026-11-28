@@ -2,12 +2,13 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
 
 st.set_page_config(
-    page_title="VN Market & Crypto Terminal - Cổ Phiếu, Trái Phiếu & Coin",
+    page_title="VN Market & Crypto Terminal - Bảng Giá & Biểu Đồ Chuyên Sâu",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -18,10 +19,225 @@ st.markdown(
 <style>
     .stTabs [data-baseweb="tab-list"] { gap: 24px; }
     .stTabs [data-baseweb="tab"] { height: 50px; font-weight: 600; }
+    div[data-testid="stMetric"] {
+        background-color: #161B22;
+        border: 1px solid #30363D;
+        padding: 12px 16px;
+        border-radius: 10px;
+    }
 </style>
 """,
     unsafe_allow_html=True,
 )
+
+
+# ==========================================
+# HÀM THIẾT KẾ BIỂU ĐỒ NẾN SẮC NÉT (PRO CHART)
+# ==========================================
+def render_pro_candlestick(
+    df: pd.DataFrame,
+    symbol: str,
+    unit_label: str = "Nghìn VNĐ",
+    is_stock: bool = True,
+    show_ema: bool = True,
+):
+  """
+    Vẽ biểu đồ nến 2 tầng (Giá + Khối lượng) chuẩn giao diện TradingView:
+    - Tầng 1 (75%): Nến Nhật sắc nét + EMA 20 / EMA 50 + Đường giá hiện tại
+    - Tầng 2 (25%): Cột khối lượng đồng bộ màu tăng/giảm
+    """
+  df = df.copy().sort_values("time").reset_index(drop=True)
+  df["EMA20"] = df["close"].ewm(span=20, adjust=False).mean()
+  df["EMA50"] = df["close"].ewm(span=50, adjust=False).mean()
+
+  # Màu cột khối lượng theo nến tăng/giảm
+  vol_colors = [
+      "rgba(0, 200, 83, 0.55)"
+      if c >= o
+      else "rgba(255, 59, 48, 0.55)"
+      for c, o in zip(df["close"], df["open"])
+  ]
+
+  fig = make_subplots(
+      rows=2,
+      cols=1,
+      shared_xaxes=True,
+      vertical_spacing=0.04,
+      row_heights=[0.74, 0.26],
+  )
+
+  # 1. Biểu đồ Nến Nhật
+  fig.add_trace(
+      go.Candlestick(
+          x=df["time"],
+          open=df["open"],
+          high=df["high"],
+          low=df["low"],
+          close=df["close"],
+          name="Giá",
+          increasing=dict(
+              line=dict(color="#00C853", width=1.2), fillcolor="#00C853"
+          ),
+          decreasing=dict(
+              line=dict(color="#FF3B30", width=1.2), fillcolor="#FF3B30"
+          ),
+      ),
+      row=1,
+      col=1,
+  )
+
+  # 2. Đường xu hướng EMA 20 & EMA 50
+  if show_ema and len(df) >= 5:
+    fig.add_trace(
+        go.Scatter(
+            x=df["time"],
+            y=df["EMA20"],
+            mode="lines",
+            name="EMA 20",
+            line=dict(color="#38BDF8", width=1.5),
+            hovertemplate="EMA 20: %{y:,.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=df["time"],
+            y=df["EMA50"],
+            mode="lines",
+            name="EMA 50",
+            line=dict(color="#F59E0B", width=1.5),
+            hovertemplate="EMA 50: %{y:,.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+  # 3. Cột Khối lượng giao dịch
+  fig.add_trace(
+      go.Bar(
+          x=df["time"],
+          y=df["volume"],
+          name="Khối lượng",
+          marker_color=vol_colors,
+          hovertemplate="KL: %{y:,.0f}<extra></extra>",
+      ),
+      row=2,
+      col=1,
+  )
+
+  # 4. Đường kẻ ngang đánh dấu mức giá đóng cửa mới nhất
+  last_close = float(df["close"].iloc[-1])
+  prev_close = float(df["close"].iloc[-2]) if len(df) >= 2 else last_close
+  line_color = "#00C853" if last_close >= prev_close else "#FF3B30"
+
+  fig.add_hline(
+      y=last_close,
+      line_dash="dot",
+      line_width=1.2,
+      line_color=line_color,
+      annotation_text=f" {last_close:,.2f} ",
+      annotation_position="right",
+      annotation_font=dict(color="#FFFFFF", size=11, family="Inter, sans-serif"),
+      annotation_bgcolor=line_color,
+      row=1,
+      col=1,
+  )
+
+  # 5. Tinh chỉnh Layout sắc nét, font chữ rõ ràng, bỏ khoảng trống cuối tuần cho CK
+  fig.update_layout(
+      title=dict(
+          text=f"<b>{symbol}</b> • Biểu đồ Kỹ thuật & Khối lượng ({unit_label})",
+          font=dict(size=15, color="#F3F4F6", family="Inter, sans-serif"),
+          x=0.01,
+          y=0.97,
+      ),
+      template="plotly_dark",
+      paper_bgcolor="#0E1117",
+      plot_bgcolor="#0E1117",
+      height=460,
+      margin=dict(l=12, r=58, t=48, b=16),
+      hovermode="x unified",
+      hoverlabel=dict(
+          bgcolor="#161B22",
+          bordercolor="#30363D",
+          font=dict(size=12, color="#F9FAFB", family="Inter, sans-serif"),
+      ),
+      legend=dict(
+          orientation="h",
+          yanchor="bottom",
+          y=1.01,
+          xanchor="right",
+          x=1.0,
+          font=dict(size=11, color="#D1D5DB"),
+          bgcolor="rgba(0,0,0,0)",
+      ),
+      xaxis_rangeslider_visible=False,
+      xaxis2_rangeslider_visible=False,
+  )
+
+  # Tùy chỉnh trục X & Crosshair
+  rangebreaks = [dict(bounds=["sat", "mon"])] if is_stock else []
+  for r in [1, 2]:
+    fig.update_xaxes(
+        showgrid=True,
+        gridcolor="rgba(255, 255, 255, 0.06)",
+        zeroline=False,
+        showspikes=True,
+        spikemode="across",
+        spikesnap="cursor",
+        spikecolor="rgba(255, 255, 255, 0.35)",
+        spikethickness=1,
+        spikedash="dash",
+        rangebreaks=rangebreaks,
+        tickfont=dict(size=11, color="#9CA3AF"),
+        row=r,
+        col=1,
+    )
+
+  # Tùy chỉnh trục Y (đặt bên phải giống TradingView để dễ soi giá hiện tại)
+  fig.update_yaxes(
+      side="right",
+      showgrid=True,
+      gridcolor="rgba(255, 255, 255, 0.06)",
+      zeroline=False,
+      showspikes=True,
+      spikemode="across",
+      spikecolor="rgba(255, 255, 255, 0.35)",
+      spikethickness=1,
+      spikedash="dash",
+      tickfont=dict(size=11, color="#9CA3AF"),
+      title_text=unit_label,
+      title_font=dict(size=11, color="#9CA3AF"),
+      row=1,
+      col=1,
+  )
+  fig.update_yaxes(
+      side="right",
+      showgrid=True,
+      gridcolor="rgba(255, 255, 255, 0.04)",
+      zeroline=False,
+      tickfont=dict(size=10, color="#6B7280"),
+      title_text="KL",
+      title_font=dict(size=10, color="#6B7280"),
+      row=2,
+      col=1,
+  )
+
+  st.plotly_chart(
+      fig,
+      use_container_width=True,
+      config={
+          "displayModeBar": True,
+          "displaylogo": False,
+          "modeBarButtonsToRemove": ["lasso2d", "select2d", "autoScale2d"],
+          "toImageButtonOptions": {
+              "format": "png",
+              "filename": f"chart_{symbol}",
+              "scale": 3,  # Xuất ảnh độ phân giải cao 3x (Retina)
+          },
+      },
+  )
 
 
 # ==========================================
@@ -30,34 +246,34 @@ st.markdown(
 def generate_fallback_history(symbol: str, days: int = 90) -> pd.DataFrame:
   base_prices = {
       "VCB": 92.5,
-      "BID": 48.2,
-      "CTG": 35.8,
-      "TCB": 24.5,
-      "MBB": 25.1,
-      "FPT": 44.6,
-      "MWG": 64.5,
-      "PNJ": 98.0,
-      "HPG": 19.9,
-      "HSG": 20.8,
-      "SSI": 26.5,
-      "VND": 15.2,
-      "VCI": 34.8,
-      "VNM": 66.2,
-      "MSN": 68.5,
-      "VIC": 41.2,
-      "VHM": 43.0,
-      "GAS": 68.0,
+      "BID": 29.35,
+      "CTG": 29.40,
+      "TCB": 19.50,
+      "MBB": 18.20,
+      "FPT": 44.60,
+      "MWG": 64.50,
+      "PNJ": 98.00,
+      "HPG": 19.90,
+      "HSG": 20.80,
+      "SSI": 26.50,
+      "VND": 15.20,
+      "VCI": 34.80,
+      "VNM": 66.20,
+      "MSN": 68.90,
+      "VIC": 41.20,
+      "VHM": 43.00,
+      "GAS": 68.00,
   }
   seed = sum(ord(c) for c in symbol)
   rng = np.random.default_rng(seed)
   dates = pd.bdate_range(end=datetime.now(), periods=days)
   start_price = base_prices.get(symbol, 50.0)
-  returns = rng.normal(0.0008, 0.016, size=days)
+  returns = rng.normal(0.0008, 0.015, size=days)
   closes = start_price * np.cumprod(1 + returns)
   opens = np.roll(closes, 1)
   opens[0] = start_price * (1 + rng.normal(0, 0.005))
-  highs = np.maximum(opens, closes) * (1 + rng.uniform(0.002, 0.018, size=days))
-  lows = np.minimum(opens, closes) * (1 - rng.uniform(0.002, 0.018, size=days))
+  highs = np.maximum(opens, closes) * (1 + rng.uniform(0.002, 0.016, size=days))
+  lows = np.minimum(opens, closes) * (1 - rng.uniform(0.002, 0.016, size=days))
   volumes = rng.integers(1_200_000, 15_000_000, size=days)
 
   return pd.DataFrame({
@@ -73,7 +289,7 @@ def generate_fallback_history(symbol: str, days: int = 90) -> pd.DataFrame:
 @st.cache_data(ttl=120)
 def fetch_vndirect_history(symbol: str, days: int = 90) -> pd.DataFrame | None:
   end_ts = int(datetime.now().timestamp())
-  start_ts = int((datetime.now() - timedelta(days=days + 20)).timestamp())
+  start_ts = int((datetime.now() - timedelta(days=days + 30)).timestamp())
   url = (
       "https://dchart-api.vndirect.com.vn/dchart/history"
       f"?resolution=D&symbol={symbol.upper()}&from={start_ts}&to={end_ts}"
@@ -142,7 +358,7 @@ def get_watchlist_quotes(symbols: list):
 # ==========================================
 def rating_label(score: float | None) -> str:
   if score is None:
-    return "Trung lập"
+    return "🟡 Trung lập"
   if score >= 0.5:
     return "🟢 Mua mạnh"
   if score >= 0.1:
@@ -156,10 +372,6 @@ def rating_label(score: float | None) -> str:
 
 @st.cache_data(ttl=30)
 def fetch_tradingview_crypto(coins: list) -> pd.DataFrame:
-  """
-    Gọi trực tiếp TradingView Scanner API (/crypto/scan) để lấy giá, % thay đổi 24h,
-    high/low, volume và tín hiệu kỹ thuật theo thời gian thực.
-    """
   tickers = [f"BINANCE:{c.upper()}USDT" for c in coins]
   url = "https://scanner.tradingview.com/crypto/scan"
   payload = {
@@ -217,7 +429,6 @@ def fetch_tradingview_crypto(coins: list) -> pd.DataFrame:
 
 @st.cache_data(ttl=120)
 def fetch_crypto_ohlc(coin: str, days: int = 90) -> pd.DataFrame:
-  """Lấy nến lịch sử ngày (1D) của Crypto qua CryptoCompare public endpoint (không bị chặn IP Mỹ)"""
   url = (
       "https://min-api.cryptocompare.com/data/v2/histoday"
       f"?fsym={coin.upper()}&tsym=USD&limit={days}"
@@ -229,7 +440,7 @@ def fetch_crypto_ohlc(coin: str, days: int = 90) -> pd.DataFrame:
     if not data:
       return pd.DataFrame()
 
-    df = pd.DataFrame({
+    return pd.DataFrame({
         "time": [datetime.fromtimestamp(int(x["time"])) for x in data],
         "open": [float(x["open"]) for x in data],
         "high": [float(x["high"]) for x in data],
@@ -237,7 +448,6 @@ def fetch_crypto_ohlc(coin: str, days: int = 90) -> pd.DataFrame:
         "close": [float(x["close"]) for x in data],
         "volume": [float(x["volumeto"]) for x in data],
     })
-    return df
   except Exception:
     return pd.DataFrame()
 
@@ -323,6 +533,10 @@ with st.sidebar:
     st.rerun()
 
   st.divider()
+  st.subheader("🎨 Tùy chọn Biểu đồ")
+  show_ema_lines = st.checkbox("Hiển thị đường EMA 20 & EMA 50", value=True)
+
+  st.divider()
   st.subheader("📌 Danh mục Cổ phiếu VN")
   default_watchlist = ["VCB", "FPT", "HPG", "MWG", "TCB", "SSI", "VNM", "MSN"]
   selected_watchlist = st.multiselect(
@@ -389,7 +603,6 @@ with st.sidebar:
 # ==========================================
 st.title("📊 Bảng Giá Cổ Phiếu, Trái Phiếu & Tiền Điện Tử (TradingView)")
 
-# Lấy nhanh giá BTC & ETH để hiển thị trên thanh chỉ số trên cùng
 df_crypto_top = fetch_tradingview_crypto(["BTC", "ETH"])
 btc_val, btc_delta = "N/A", None
 eth_val, eth_delta = "N/A", None
@@ -406,7 +619,7 @@ if not df_crypto_top.empty:
 col1, col2, col3, col4 = st.columns(4)
 with col1:
   st.metric(
-      label="VN-INDEX (Tham chiếu)", value="1,285.40", delta="+8.25 (+0.65%)"
+      label="VN-INDEX (Tham chiếu)", value="1,653.90", delta="+24.22 (+1.49%)"
   )
 with col2:
   st.metric(label="Lợi suất TPCP 10Y", value="2.92%", delta="+0.03%")
@@ -427,16 +640,14 @@ tab_stock, tab_crypto, tab_bond = st.tabs([
 # TAB 1: CỔ PHIẾU VIỆT NAM
 # ------------------------------------------
 with tab_stock:
-  col_table, col_chart = st.columns([1.1, 1.3])
+  col_table, col_chart = st.columns([1.05, 1.35])
 
   with col_table:
     st.subheader("Bảng Giá Trực Tuyến (Đơn vị: Nghìn VNĐ)")
     if selected_watchlist:
       df_quotes, is_demo = get_watchlist_quotes(selected_watchlist)
       if is_demo:
-        st.caption(
-            "ℹ️ Đang dùng dữ liệu mô phỏng dự phòng cho một số/toàn bộ mã."
-        )
+        st.caption("ℹ️ Đang hiển thị dữ liệu dự phòng cho một số/toàn bộ mã.")
 
       if not df_quotes.empty:
         alert_row = df_quotes[df_quotes["Mã CK"] == alert_symbol]
@@ -450,7 +661,7 @@ with tab_stock:
 
         def color_change(val):
           if val > 0:
-            return "color: #00C805; font-weight: bold;"
+            return "color: #00C853; font-weight: bold;"
           elif val < 0:
             return "color: #FF3B30; font-weight: bold;"
           return "color: #FFD60A;"
@@ -466,13 +677,12 @@ with tab_stock:
             "Khối lượng": "{:,}",
         })
         st.dataframe(
-            styled_df, use_container_width=True, height=420, hide_index=True
+            styled_df, use_container_width=True, height=470, hide_index=True
         )
     else:
       st.info("Vui lòng chọn ít nhất 1 mã cổ phiếu ở thanh bên trái.")
 
   with col_chart:
-    st.subheader("Biểu Đồ Phân Tích Kỹ Thuật")
     c_sym, c_days = st.columns([1, 1])
     with c_sym:
       chart_symbol = st.selectbox(
@@ -489,45 +699,29 @@ with tab_stock:
 
     df_hist, _ = get_stock_history(chart_symbol, days=timeframe)
     if not df_hist.empty:
-      fig = go.Figure(
-          data=[
-              go.Candlestick(
-                  x=df_hist["time"],
-                  open=df_hist["open"],
-                  high=df_hist["high"],
-                  low=df_hist["low"],
-                  close=df_hist["close"],
-                  increasing_line_color="#00C805",
-                  decreasing_line_color="#FF3B30",
-                  name=chart_symbol,
-              )
-          ]
+      render_pro_candlestick(
+          df_hist,
+          symbol=chart_symbol,
+          unit_label="Nghìn VNĐ",
+          is_stock=True,
+          show_ema=show_ema_lines,
       )
-      fig.update_layout(
-          title=f"Biểu đồ nến Nhật - {chart_symbol}",
-          yaxis_title="Giá (Nghìn VNĐ)",
-          xaxis_rangeslider_visible=False,
-          template="plotly_dark",
-          height=400,
-          margin=dict(l=10, r=10, t=40, b=10),
-      )
-      st.plotly_chart(fig, use_container_width=True)
 
 # ------------------------------------------
 # TAB 2: CRYPTO TỪ TRADINGVIEW
 # ------------------------------------------
 with tab_crypto:
-  c_left, c_right = st.columns([1.15, 1.25])
+  c_left, c_right = st.columns([1.05, 1.35])
 
   with c_left:
-    st.subheader("Bảng Giá Crypto (Nguồn: TradingView / Binance)")
+    st.subheader("Bảng Giá Crypto (TradingView / Binance)")
     if selected_coins:
       df_crypto = fetch_tradingview_crypto(selected_coins)
       if not df_crypto.empty:
 
         def color_crypto(val):
           if val > 0:
-            return "color: #00C805; font-weight: bold;"
+            return "color: #00C853; font-weight: bold;"
           elif val < 0:
             return "color: #FF3B30; font-weight: bold;"
           return "color: #FFD60A;"
@@ -543,7 +737,7 @@ with tab_crypto:
             "KL 24h": "{:,.0f}",
         })
         st.dataframe(
-            styled_crypto, use_container_width=True, height=430, hide_index=True
+            styled_crypto, use_container_width=True, height=470, hide_index=True
         )
       else:
         st.warning("Không thể kết nối tới TradingView Scanner lúc này.")
@@ -551,7 +745,6 @@ with tab_crypto:
       st.info("Vui lòng chọn ít nhất 1 đồng coin ở thanh bên trái.")
 
   with c_right:
-    st.subheader("Biểu Đồ Nến Crypto")
     cc_sym, cc_mode = st.columns([1, 1])
     with cc_sym:
       selected_coin_chart = st.selectbox(
@@ -560,13 +753,16 @@ with tab_crypto:
       )
     with cc_mode:
       chart_engine = st.selectbox(
-          "Kiểu hiển thị biểu đồ:",
-          options=["TradingView Widget (Trực tiếp)", "Biểu đồ nến Plotly"],
+          "Kiểu biểu đồ:",
+          options=[
+              "Biểu đồ nến Pro (Plotly + Volume + EMA)",
+              "TradingView Widget (Trực tiếp)",
+          ],
       )
 
     if chart_engine == "TradingView Widget (Trực tiếp)":
       tv_widget_html = f"""
-      <div class="tradingview-widget-container" style="height:410px;width:100%;">
+      <div class="tradingview-widget-container" style="height:460px;width:100%;">
         <div id="tradingview_crypto_chart" style="height:100%;width:100%;"></div>
         <script type="text/javascript" src="https://s3.tradingview.com/tv.js"></script>
         <script type="text/javascript">
@@ -586,33 +782,17 @@ with tab_crypto:
         </script>
       </div>
       """
-      components.html(tv_widget_html, height=420)
+      components.html(tv_widget_html, height=465)
     else:
       df_c_hist = fetch_crypto_ohlc(selected_coin_chart, days=90)
       if not df_c_hist.empty:
-        fig_c = go.Figure(
-            data=[
-                go.Candlestick(
-                    x=df_c_hist["time"],
-                    open=df_c_hist["open"],
-                    high=df_c_hist["high"],
-                    low=df_c_hist["low"],
-                    close=df_c_hist["close"],
-                    increasing_line_color="#00C805",
-                    decreasing_line_color="#FF3B30",
-                    name=f"{selected_coin_chart}/USDT",
-                )
-            ]
+        render_pro_candlestick(
+            df_c_hist,
+            symbol=f"{selected_coin_chart}/USDT",
+            unit_label="USDT",
+            is_stock=False,
+            show_ema=show_ema_lines,
         )
-        fig_c.update_layout(
-            title=f"Biểu đồ nến ngày - {selected_coin_chart}/USDT",
-            yaxis_title="Giá (USDT)",
-            xaxis_rangeslider_visible=False,
-            template="plotly_dark",
-            height=410,
-            margin=dict(l=10, r=10, t=40, b=10),
-        )
-        st.plotly_chart(fig_c, use_container_width=True)
 
 # ------------------------------------------
 # TAB 3: TRÁI PHIẾU VIỆT NAM
