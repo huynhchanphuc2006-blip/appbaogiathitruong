@@ -5,7 +5,7 @@ import requests
 import streamlit as st
 
 st.set_page_config(
-    page_title="VN Sector AI Bot - Phân Tích Ngành & BCTC Cả Năm",
+    page_title="VN Sector AI Bot - Trợ Lý Thị Trường & Cân Đo Rủi Ro",
     page_icon="🏦",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -35,6 +35,15 @@ st.markdown(
         border-bottom: 1px solid #1E293B;
         padding-bottom: 8px;
         margin-bottom: 12px;
+    }
+    .warn-box {
+        background-color: #1F1617;
+        border: 1px solid #7F1D1D;
+        border-radius: 8px;
+        padding: 10px 14px;
+        color: #FCA5A5;
+        margin-top: 8px;
+        font-size: 13px;
     }
 </style>
 """,
@@ -111,41 +120,47 @@ def safe_float(val, default=np.nan) -> float:
         return default
 
 
+def format_vnd_compact(amount: float) -> str:
+    if pd.isna(amount):
+        return "—"
+    abs_val = abs(float(amount))
+    sign = "-" if amount < 0 else ""
+    if abs_val >= 1_000_000_000:
+        return f"{sign}{abs_val / 1_000_000_000:,.2f} tỷ đ"
+    if abs_val >= 1_000_000:
+        return f"{sign}{abs_val / 1_000_000:,.2f} tr đ"
+    return f"{sign}{abs_val:,.0f} đ"
+
+
 # ==========================================
-# 1. TẢI TOÀN BỘ CỔ PHIẾU VN KÈM NGÀNH & BCTC CẢ NĂM (FY)
+# 1. LỚP DỮ LIỆU: BCTC CẢ NĂM + OHLC LỊCH SỬ
 # ==========================================
 @st.cache_data(ttl=180)
 def fetch_vn_market_with_fundamentals() -> pd.DataFrame:
-    """
-    Quét toàn bộ cổ phiếu Việt Nam trên TradingView kèm:
-    - Phân ngành (sector, industry)
-    - Giá & thanh khoản
-    - Báo cáo tài chính cả năm (ROE FY, ROA FY, P/E, P/B, Tăng trưởng doanh thu/EPS YoY, Nợ/VCSH, Cổ tức)
-    """
     url = "https://scanner.tradingview.com/vietnam/scan"
     payload = {
         "options": {"lang": "vi"},
         "markets": ["vietnam"],
         "symbols": {"query": {"types": ["stock", "dr"]}},
         "columns": [
-            "name",                                        # 0: Mã CK
-            "description",                                 # 1: Tên công ty
-            "exchange",                                    # 2: Sàn
-            "sector",                                      # 3: Lĩnh vực (Sector)
-            "industry",                                    # 4: Nhóm ngành chi tiết (Industry)
-            "close",                                       # 5: Giá khớp
-            "change",                                      # 6: % Thay đổi
-            "volume",                                      # 7: Khối lượng
-            "market_cap_basic",                            # 8: Vốn hóa
-            "price_earnings_ttm",                          # 9: P/E
-            "price_book_fq",                               # 10: P/B
-            "return_on_equity_fy",                         # 11: ROE cả năm (%)
-            "return_on_assets_fy",                         # 12: ROA cả năm (%)
-            "total_revenue_yoy_growth_fy",                 # 13: Tăng trưởng doanh thu cả năm YoY (%)
-            "earnings_per_share_diluted_yoy_growth_fy",    # 14: Tăng trưởng EPS cả năm YoY (%)
-            "debt_to_equity_fq",                           # 15: Nợ / Vốn chủ sở hữu
-            "dividend_yield_recent",                       # 16: Tỷ suất cổ tức (%)
-            "ATR",                                         # 17: ATR biến động giá
+            "name",
+            "description",
+            "exchange",
+            "sector",
+            "industry",
+            "close",
+            "change",
+            "volume",
+            "market_cap_basic",
+            "price_earnings_ttm",
+            "price_book_fq",
+            "return_on_equity_fy",
+            "return_on_assets_fy",
+            "total_revenue_yoy_growth_fy",
+            "earnings_per_share_diluted_yoy_growth_fy",
+            "debt_to_equity_fq",
+            "dividend_yield_recent",
+            "ATR",
         ],
         "sort": {"sortBy": "market_cap_basic", "sortOrder": "desc"},
         "range": [0, 2000],
@@ -226,10 +241,10 @@ def fetch_stock_ohlc(symbol: str, days: int = 120) -> pd.DataFrame:
         if data.get("s") == "ok" and data.get("t"):
             df = pd.DataFrame({
                 "time": [datetime.fromtimestamp(int(t)) for t in data["t"]],
-                "open": [float(x) for x in data["o"]],
-                "high": [float(x) for x in data["h"]],
-                "low": [float(x) for x in data["l"]],
-                "close": [float(x) for x in data["c"]],
+                "open": [normalize_vn_price(x) for x in data["o"]],
+                "high": [normalize_vn_price(x) for x in data["h"]],
+                "low": [normalize_vn_price(x) for x in data["l"]],
+                "close": [normalize_vn_price(x) for x in data["c"]],
                 "volume": [int(float(x)) for x in data["v"]],
             })
             df = df[df["close"] > 0].reset_index(drop=True)
@@ -241,7 +256,7 @@ def fetch_stock_ohlc(symbol: str, days: int = 120) -> pd.DataFrame:
 
 
 # ==========================================
-# 2. BOT SO SÁNH BCTC CẢ NĂM & QUẢN LÝ RỦI RO TRONG CÙNG NGÀNH
+# 2. LỚP CHẤM ĐIỂM BCTC & CÂN ĐO RỦI RO THEO VỐN
 # ==========================================
 def score_sector_peers(
     df_sector: pd.DataFrame,
@@ -273,7 +288,12 @@ def score_sector_peers(
     pos_weights = []
     pos_values_vnd = []
     est_shares_list = []
+    est_loss_vnd_list = []
+    actual_cap_risk_pct_list = []
     rm_notes = []
+
+    risk_budget_vnd = capital_vnd * (max_risk_per_trade_pct / 100.0)
+    cap_budget_vnd = capital_vnd * (max_weight_pct / 100.0)
 
     for _, row in df.iterrows():
         pts = 50.0
@@ -292,11 +312,10 @@ def score_sector_peers(
         atr = row["ATR"]
         vol = row["Khối lượng"]
 
-        # 1. ROE & ROA cả năm
         if pd.notna(roe):
             if roe >= max(15.0, med_roe * 1.15):
                 pts += 14
-                note_list.append(f"ROE năm đạt {roe:.1f}% (vượt trung vị ngành {med_roe:.1f}%)")
+                note_list.append(f"ROE năm {roe:.1f}% (trung vị ngành {med_roe:.1f}%)")
             elif roe >= med_roe:
                 pts += 7
             elif roe < 5.0:
@@ -305,16 +324,15 @@ def score_sector_peers(
         if pd.notna(roa) and roa >= (1.2 if is_bank_sector else 6.0):
             pts += 4
 
-        # 2. Tăng trưởng doanh thu & EPS cả năm
         if pd.notna(eps_g):
             if eps_g >= max(15.0, med_eps_g * 1.1):
                 pts += 11
-                note_list.append(f"EPS năm tăng mạnh +{eps_g:.1f}%")
+                note_list.append(f"EPS năm +{eps_g:.1f}%")
             elif eps_g > 0:
                 pts += 5
             elif eps_g < -10.0:
                 pts -= 10
-                note_list.append(f"EPS năm giảm {eps_g:.1f}%")
+                note_list.append(f"EPS năm {eps_g:.1f}%")
 
         if pd.notna(rev_g):
             if rev_g >= max(10.0, med_rev_g):
@@ -322,11 +340,10 @@ def score_sector_peers(
             elif rev_g < -5.0:
                 pts -= 6
 
-        # 3. Định giá tương đối so với ngành
         if pd.notna(pe) and pe > 0:
             if pe <= med_pe * 0.85:
                 pts += 7
-                note_list.append(f"Định giá P/E {pe:.1f}x hấp dẫn hơn ngành ({med_pe:.1f}x)")
+                note_list.append(f"P/E {pe:.1f}x < ngành ({med_pe:.1f}x)")
             elif pe > med_pe * 1.6:
                 pts -= 6
         if pd.notna(pb) and pb > 0:
@@ -335,11 +352,9 @@ def score_sector_peers(
             elif pb > med_pb * 1.8:
                 pts -= 4
 
-        # 4. Cổ tức
         if div_y >= 3.0:
             pts += 4
 
-        # 5. Tính Rủi ro (%)
         risk = 28.0
         atr_pct = (atr / price * 100.0) if price > 0 else 2.5
         risk += min(25.0, max(0.0, (atr_pct - 1.5) * 6.5))
@@ -348,8 +363,8 @@ def score_sector_peers(
             if de > max(2.0, med_de * 1.4):
                 risk += 14.0
                 pts -= 6.0
-                note_list.append(f"Đòn bẩy Nợ/VCSH cao ({de:.2f}x)")
-                rm_list.append(f"Nợ/VCSH {de:.2f}x cao")
+                note_list.append(f"Nợ/VCSH cao ({de:.2f}x)")
+                rm_list.append(f"Nợ/VCSH {de:.2f}x")
             elif de < 0.8:
                 risk -= 5.0
 
@@ -357,12 +372,12 @@ def score_sector_peers(
             risk += 16.0
             pts -= 5.0
             note_list.append("Thanh khoản thấp")
-            rm_list.append("Thanh khoản thấp (<50k)")
+            rm_list.append("KL < 50k")
         elif vol >= 1_000_000:
             risk -= 6.0
 
         if atr_pct >= 4.5:
-            rm_list.append(f"Biến động ATR/giá cao ({atr_pct:.1f}%)")
+            rm_list.append(f"ATR/Giá {atr_pct:.1f}%")
 
         missing_bctc = sum(pd.isna(x) for x in [roe, pe, pb, eps_g])
         risk += missing_bctc * 4.5
@@ -374,7 +389,6 @@ def score_sector_peers(
             1,
         )
 
-        # Khuyến nghị hành động kết hợp ngưỡng rủi ro tối đa cho phép
         if risk_pct > max_allowed_risk_pct or final_score < 42:
             rec = "TRÁNH / RỦI RO CAO"
         elif final_score >= 68 and prob_up >= 58 and risk_pct <= 48:
@@ -384,19 +398,17 @@ def score_sector_peers(
         else:
             rec = "TRUNG LẬP"
 
-        # Quản lý rủi ro vị thế: Cắt lỗ theo ATR & giới hạn vốn theo ngân sách rủi ro
         price_vnd = price * 1000.0 if price > 0 else np.nan
         eff_atr = atr if (pd.notna(atr) and atr > 0) else (price * 0.02 if price > 0 else np.nan)
         stop_p = max(0.01, price - atr_mult * eff_atr) if (price > 0 and pd.notna(eff_atr)) else np.nan
         risk_per_sh_vnd = max(0.0, (price - stop_p) * 1000.0) if (price > 0 and pd.notna(stop_p)) else np.nan
 
-        risk_budget_vnd = capital_vnd * (max_risk_per_trade_pct / 100.0)
-        cap_budget_vnd = capital_vnd * (max_weight_pct / 100.0)
-
         if "TRÁNH" in rec or not (price > 0):
             alloc_pct = 0.0
             pos_vnd = 0.0
             shares = 0
+            loss_vnd = 0.0
+            cap_risk_pct = 0.0
         else:
             if pd.notna(risk_per_sh_vnd) and risk_per_sh_vnd > 0 and pd.notna(price_vnd) and price_vnd > 0:
                 shares_by_risk = risk_budget_vnd / risk_per_sh_vnd
@@ -404,24 +416,30 @@ def score_sector_peers(
             else:
                 val_by_risk = cap_budget_vnd * 0.5
 
-            # Giảm tỷ trọng nếu chỉ ở mức thăm dò hoặc trung lập
             scale_factor = 1.0 if "ƯU TIÊN MUA" in rec else 0.5
             pos_vnd = min(cap_budget_vnd * scale_factor, val_by_risk)
-            alloc_pct = round((pos_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0, 1)
             shares = int((pos_vnd // price_vnd) // 100 * 100) if (pd.notna(price_vnd) and price_vnd > 0) else 0
             if shares == 0 and pos_vnd >= price_vnd:
                 shares = int(pos_vnd // price_vnd)
+
+            actual_pos_vnd = shares * price_vnd if pd.notna(price_vnd) else 0.0
+            alloc_pct = round((actual_pos_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0, 1)
+            pos_vnd = round(actual_pos_vnd, 0)
+            loss_vnd = round(shares * (risk_per_sh_vnd if pd.notna(risk_per_sh_vnd) else 0.0), 0)
+            cap_risk_pct = round((loss_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0, 2)
 
         scores.append(round(final_score, 1))
         win_probs.append(prob_up)
         risk_pcts.append(risk_pct)
         actions.append(rec)
-        reasons.append("; ".join(note_list[:2]) if note_list else "Chỉ số BCTC ở mức trung bình ngành")
+        reasons.append("; ".join(note_list[:2]) if note_list else "BCTC ở mức trung bình ngành")
         stop_losses.append(round(stop_p, 2) if pd.notna(stop_p) else np.nan)
         risk_per_share_list.append(round(risk_per_sh_vnd, 0) if pd.notna(risk_per_sh_vnd) else np.nan)
         pos_weights.append(alloc_pct)
-        pos_values_vnd.append(round(pos_vnd, 0))
+        pos_values_vnd.append(pos_vnd)
         est_shares_list.append(shares)
+        est_loss_vnd_list.append(loss_vnd)
+        actual_cap_risk_pct_list.append(cap_risk_pct)
         rm_notes.append(" | ".join(rm_list) if rm_list else "Trong ngưỡng kiểm soát")
 
     df["Điểm BCTC"] = scores
@@ -429,9 +447,11 @@ def score_sector_peers(
     df["Rủi ro (%)"] = risk_pcts
     df["Cắt lỗ (Nghìn)"] = stop_losses
     df["Rủi ro/CP (đ)"] = risk_per_share_list
-    df["Tỷ trọng tối đa (%)"] = pos_weights
+    df["Tỷ trọng thực tế (%)"] = pos_weights
     df["Vốn phân bổ (đ)"] = pos_values_vnd
     df["SL CP ước tính"] = est_shares_list
+    df["Lỗ nếu chạm SL (đ)"] = est_loss_vnd_list
+    df["Rủi ro / Tổng vốn (%)"] = actual_cap_risk_pct_list
     df["Khuyến nghị Bot"] = actions
     df["Cảnh báo rủi ro"] = rm_notes
     df["Luận điểm BCTC"] = reasons
@@ -442,7 +462,7 @@ def score_sector_peers(
 
 
 # ==========================================
-# SIDEBAR: LỌC NHÓM NGÀNH & THIẾT LẬP QUẢN LÝ RỦI RO
+# SIDEBAR: NHẬP VỐN, LỌC NGÀNH & QUẢN TRỊ RỦI RO
 # ==========================================
 df_all = fetch_vn_market_with_fundamentals()
 
@@ -454,74 +474,32 @@ if df_all.empty:
     st.stop()
 
 with st.sidebar:
-    st.title("🏦 Bộ Lọc Nhóm Ngành VN")
-    st.caption(f"Dữ liệu cập nhật: {datetime.now().strftime('%H:%M:%S - %d/%m/%Y')}")
+    st.title("🏦 Trợ Lý Market VN")
+    st.caption(f"Cập nhật: {datetime.now().strftime('%H:%M:%S - %d/%m/%Y')}")
     if st.button("🔄 Cập nhật BCTC & Giá ngành", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
 
     st.divider()
-
-    all_sectors = sorted(df_all["Lĩnh vực"].unique().tolist())
-    all_industries = sorted(df_all["Nhóm ngành"].unique().tolist())
-    st.info(
-        f"📊 Toàn thị trường hiện có **{len(all_sectors)} Lĩnh vực lớn** "
-        f"và **{len(all_industries)} Nhóm ngành chi tiết** ({len(df_all)} cổ phiếu)."
+    st.subheader("💰 Nhập Vốn & Cân Đo Rủi Ro")
+    capital_unit = st.radio(
+        "Đơn vị nhập vốn:",
+        options=["Triệu VNĐ", "VNĐ", "Tỷ VNĐ"],
+        horizontal=True,
     )
+    unit_mult = {"VNĐ": 1.0, "Triệu VNĐ": 1_000_000.0, "Tỷ VNĐ": 1_000_000_000.0}[capital_unit]
+    default_cap_display = 100.0 if capital_unit == "Triệu VNĐ" else (100_000_000.0 if capital_unit == "VNĐ" else 0.1)
 
-    filter_level = st.radio(
-        "Chế độ lọc ngành:",
-        options=[
-            "Theo Nhóm ngành chi tiết (VD: Ngân hàng, Thép, Chứng khoán...)",
-            "Theo Lĩnh vực lớn (20 nhóm cấp 1)",
-        ],
+    capital_input = st.number_input(
+        f"Tổng vốn giao dịch ({capital_unit}):",
+        min_value=0.0,
+        max_value=1_000_000_000_000.0,
+        value=float(default_cap_display),
+        step=10.0 if capital_unit == "Triệu VNĐ" else (1_000_000.0 if capital_unit == "VNĐ" else 0.05),
     )
+    capital_vnd = float(capital_input) * unit_mult
+    st.caption(f"Vốn quy đổi: **{format_vnd_compact(capital_vnd)}**")
 
-    if filter_level.startswith("Theo Nhóm ngành chi tiết"):
-        bank_industries = [x for x in all_industries if "Banks" in x]
-        default_idx = all_industries.index(bank_industries[0]) if bank_industries else 0
-        selected_group = st.selectbox(
-            "🏭 Chọn Nhóm ngành cần Bot so sánh:",
-            options=all_industries,
-            index=default_idx,
-        )
-        df_group = df_all[df_all["Nhóm ngành"] == selected_group].copy()
-    else:
-        default_sec_idx = 0
-        for i, s in enumerate(all_sectors):
-            if "Tài chính" in s:
-                default_sec_idx = i
-                break
-        selected_group = st.selectbox(
-            "🌐 Chọn Lĩnh vực lớn:",
-            options=all_sectors,
-            index=default_sec_idx,
-        )
-        df_group = df_all[df_all["Lĩnh vực"] == selected_group].copy()
-
-    min_vol_filter = st.number_input(
-        "Lọc thanh khoản tối thiểu (CP/phiên):",
-        min_value=0,
-        max_value=50_000_000,
-        value=10_000,
-        step=10_000,
-    )
-    if min_vol_filter > 0:
-        df_filtered = df_group[df_group["Khối lượng"] >= min_vol_filter].copy()
-        if df_filtered.empty:
-            df_filtered = df_group.copy()
-    else:
-        df_filtered = df_group.copy()
-
-    st.divider()
-    st.subheader("🛡️ Quản Lý Rủi Ro Vị Thế")
-    capital_vnd = st.number_input(
-        "Tổng vốn danh mục (VNĐ):",
-        min_value=1_000_000.0,
-        max_value=100_000_000_000.0,
-        value=100_000_000.0,
-        step=5_000_000.0,
-    )
     max_risk_per_trade_pct = st.slider(
         "Rủi ro tối đa mỗi lệnh (% vốn):",
         min_value=0.5,
@@ -530,7 +508,7 @@ with st.sidebar:
         step=0.5,
     )
     max_weight_pct = st.slider(
-        "Trần tỷ trọng tối đa 1 mã (%):",
+        "Trần tỷ trọng tối đa 1 mã (% vốn):",
         min_value=5.0,
         max_value=50.0,
         value=20.0,
@@ -551,14 +529,62 @@ with st.sidebar:
         step=5.0,
     )
 
-# ==========================================
-# GIAO DIỆN CHÍNH: TỔNG HỢP NGÀNH, QUẢN LÝ RỦI RO & KHUYẾN NGHỊ
-# ==========================================
-st.title("🤖 Bot Phân Tích & So Sánh Cổ Phiếu Cùng Ngành (BCTC Cả Năm)")
+    st.divider()
+    st.subheader("🏭 Bộ Lọc Nhóm Ngành")
+    all_sectors = sorted(df_all["Lĩnh vực"].unique().tolist())
+    all_industries = sorted(df_all["Nhóm ngành"].unique().tolist())
 
-tab_bot, tab_overview = st.tabs([
-    f"🏆 Bot So Sánh Ngành: {selected_group}",
-    f"🗂️ Tổng Hợp Tất Cả {len(all_industries)} Nhóm Ngành Chứng Khoán VN",
+    filter_level = st.radio(
+        "Chế độ lọc ngành:",
+        options=[
+            "Theo Nhóm ngành chi tiết",
+            "Theo Lĩnh vực lớn (20 nhóm cấp 1)",
+        ],
+    )
+
+    if filter_level.startswith("Theo Nhóm ngành chi tiết"):
+        bank_industries = [x for x in all_industries if "Banks" in x]
+        default_idx = all_industries.index(bank_industries[0]) if bank_industries else 0
+        selected_group = st.selectbox(
+            "Chọn Nhóm ngành:",
+            options=all_industries,
+            index=default_idx,
+        )
+        df_group = df_all[df_all["Nhóm ngành"] == selected_group].copy()
+    else:
+        default_sec_idx = 0
+        for i, s in enumerate(all_sectors):
+            if "Tài chính" in s:
+                default_sec_idx = i
+                break
+        selected_group = st.selectbox(
+            "Chọn Lĩnh vực lớn:",
+            options=all_sectors,
+            index=default_sec_idx,
+        )
+        df_group = df_all[df_all["Lĩnh vực"] == selected_group].copy()
+
+    min_vol_filter = st.number_input(
+        "Thanh khoản tối thiểu (CP/phiên):",
+        min_value=0,
+        max_value=50_000_000,
+        value=10_000,
+        step=10_000,
+    )
+    df_filtered = df_group[df_group["Khối lượng"] >= min_vol_filter].copy()
+    if df_filtered.empty:
+        df_filtered = df_group.copy()
+
+
+# ==========================================
+# GIAO DIỆN CHÍNH
+# ==========================================
+st.title("🤖 Trợ Lý Market VN — Phân Tích Ngành, BCTC Cả Năm & Cân Đo Rủi Ro")
+
+tab_bot, tab_detail, tab_overview = st.tabs([
+    f"🏆 Cân Đo & So Sánh Ngành: {selected_group}",
+    "📈 Soi Chi Tiết Mã & Vùng Cắt Lỗ",
+    f"🗂️ Toàn Cảnh {len(all_industries)} Nhóm Ngành",
 ])
 
 with tab_bot:
@@ -578,12 +604,26 @@ with tab_bot:
     else:
         top1 = df_ranked.iloc[0]
         risk_budget_total = capital_vnd * (max_risk_per_trade_pct / 100.0)
+        total_alloc_vnd = float(df_ranked["Vốn phân bổ (đ)"].sum())
+        total_sl_loss_vnd = float(df_ranked["Lỗ nếu chạm SL (đ)"].sum())
+        total_sl_risk_pct = (total_sl_loss_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Số cổ phiếu cùng ngành", f"{len(df_ranked)} mã")
-        c2.metric("Ứng viên số 1 ngành", f"{top1['Mã CK']} ({top1['Sàn']})", delta=f"Điểm BCTC: {top1['Điểm BCTC']}/100")
-        c3.metric("Ngân sách rủi ro / mã", f"{risk_budget_total:,.0f} đ", delta=f"Trần tỷ trọng: {max_weight_pct:.0f}%")
-        c4.metric("Cắt lỗ tham chiếu #1", f"{top1['Cắt lỗ (Nghìn)']}k", delta=f"Rủi ro: {top1['Rủi ro (%)']}%")
+        c1.metric("Tổng vốn nhập", format_vnd_compact(capital_vnd), delta=f"Ngân sách rủi ro/lệnh: {format_vnd_compact(risk_budget_total)}")
+        c2.metric("Ứng viên #1 ngành", f"{top1['Mã CK']} ({top1['Sàn']})", delta=f"Điểm BCTC: {top1['Điểm BCTC']}/100")
+        c3.metric("Lỗ ước tính #1 (nếu chạm SL)", format_vnd_compact(top1["Lỗ nếu chạm SL (đ)"]), delta=f"{top1['Rủi ro / Tổng vốn (%)']:.2f}% tổng vốn")
+        c4.metric("Tổng vốn đề xuất (ngành)", format_vnd_compact(total_alloc_vnd), delta=f"Tổng lỗ nếu tất cả chạm SL: {total_sl_risk_pct:.2f}% vốn")
+
+        if capital_vnd <= 0:
+            st.markdown(
+                '<div class="warn-box">⚠️ Tổng vốn đang là 0 đ — hãy nhập số vốn ở thanh bên trái để tính khối lượng CP và mức lỗ theo tiền mặt.</div>',
+                unsafe_allow_html=True,
+            )
+        elif total_alloc_vnd > capital_vnd:
+            st.markdown(
+                f'<div class="warn-box">⚠️ Tổng vốn đề xuất cho các mã trong nhóm ({format_vnd_compact(total_alloc_vnd)}) đang vượt tổng vốn nhập ({format_vnd_compact(capital_vnd)}). Hãy thu hẹp số lượng mã chọn mua hoặc hạ trần tỷ trọng mỗi mã.</div>',
+                unsafe_allow_html=True,
+            )
 
         rec_lines = ""
         for _, r in df_ranked.head(3).iterrows():
@@ -596,8 +636,8 @@ with tab_bot:
                 f"<div style='margin-bottom:6px;'>"
                 f"<b>#{int(r['Hạng'])} {r['Mã CK']}</b> ({r['Doanh nghiệp']}) — "
                 f"<span style='color:{badge_color}; font-weight:700;'>{r['Khuyến nghị Bot']}</span> | "
-                f"Xác suất tăng: <b>{r['Xác suất tăng (%)']}%</b> | Rủi ro: <b>{r['Rủi ro (%)']}%</b> | "
-                f"Cắt lỗ: <b>{r['Cắt lỗ (Nghìn)']}k</b> | Tỷ trọng gợi ý: <b>{r['Tỷ trọng tối đa (%)']}%</b> ({int(r['SL CP ước tính']):,} CP) | "
+                f"SL gợi ý: <b>{int(r['SL CP ước tính']):,} CP</b> ({format_vnd_compact(r['Vốn phân bổ (đ)'])}, {r['Tỷ trọng thực tế (%)']}%) | "
+                f"Cắt lỗ: <b>{r['Cắt lỗ (Nghìn)']}k</b> | Lỗ tối đa: <b>{format_vnd_compact(r['Lỗ nếu chạm SL (đ)'])}</b> ({r['Rủi ro / Tổng vốn (%)']}%) | "
                 f"<span style='color:#9CA3AF;'>{r['Luận điểm BCTC']}</span>"
                 f"</div>"
             )
@@ -605,20 +645,24 @@ with tab_bot:
         st.markdown(
             f"""
             <div class="bot-box">
-              <div class="bot-header">💡 KẾT LUẬN SO SÁNH BCTC CẢ NĂM & QUẢN LÝ RỦI RO — NGÀNH: {selected_group.upper()}</div>
+              <div class="bot-header">💡 CÂN ĐO RỦI RO THEO VỐN ({format_vnd_compact(capital_vnd)}) & BCTC CẢ NĂM — {selected_group.upper()}</div>
               <div style="margin-bottom:10px; color:#CBD5E1;">
-                Bot đã đối chiếu <b>ROE cả năm, ROA cả năm, Tăng trưởng Doanh thu/EPS YoY, Định giá P/E – P/B</b> và áp dụng <b>khung quản lý rủi ro ({max_risk_per_trade_pct:.1f}% vốn/lệnh, cắt lỗ {atr_mult:.2f}×ATR)</b> trên {len(df_ranked)} doanh nghiệp cùng ngành:
+                Khung quản trị: tối đa <b>{max_risk_per_trade_pct:.1f}% vốn/lệnh</b> ({format_vnd_compact(risk_budget_total)}), trần tỷ trọng <b>{max_weight_pct:.0f}%/mã</b>, cắt lỗ <b>{atr_mult:.2f}×ATR</b>:
               </div>
               {rec_lines}
               <div style="margin-top:10px; font-size:12px; color:#94A3B8;">
-                - Lưu ý: Chỉ số định lượng, mức cắt lỗ ATR và khối lượng ước tính dùng để hỗ trợ phân tích và quản trị rủi ro tham khảo, không tự động đặt lệnh và không phải lời khuyên đầu tư.
+                * Lưu ý: Số liệu phục vụ mô phỏng và quản trị rủi ro tham khảo, không tự động đặt lệnh và không phải lời khuyên đầu tư.
               </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-        st.markdown("### 📋 Bảng Xếp Hạng, Quản Lý Rủi Ro & Chỉ Số BCTC Cả Năm")
+        st.markdown("### 📊 Bức Tranh Chất Lượng BCTC vs Mức Rủi Ro Trong Ngành")
+        chart_df = df_ranked[["Mã CK", "Điểm BCTC", "Rủi ro (%)", "Lỗ nếu chạm SL (đ)"]].set_index("Mã CK")
+        st.bar_chart(chart_df[["Điểm BCTC", "Rủi ro (%)"]], height=260)
+
+        st.markdown("### 📋 Bảng Xếp Hạng & Cân Đo Rủi Ro Chi Tiết")
         show_cols = [
             "Hạng",
             "Mã CK",
@@ -630,9 +674,11 @@ with tab_bot:
             "Rủi ro (%)",
             "Cắt lỗ (Nghìn)",
             "Rủi ro/CP (đ)",
-            "Tỷ trọng tối đa (%)",
-            "Vốn phân bổ (đ)",
             "SL CP ước tính",
+            "Vốn phân bổ (đ)",
+            "Tỷ trọng thực tế (%)",
+            "Lỗ nếu chạm SL (đ)",
+            "Rủi ro / Tổng vốn (%)",
             "Khuyến nghị Bot",
             "Cảnh báo rủi ro",
             "ROE FY (%)",
@@ -667,9 +713,11 @@ with tab_bot:
                     "Rủi ro (%)": "{:.1f}%",
                     "Cắt lỗ (Nghìn)": "{:.2f}",
                     "Rủi ro/CP (đ)": "{:,.0f}",
-                    "Tỷ trọng tối đa (%)": "{:.1f}%",
-                    "Vốn phân bổ (đ)": "{:,.0f}",
                     "SL CP ước tính": "{:,.0f}",
+                    "Vốn phân bổ (đ)": "{:,.0f}",
+                    "Tỷ trọng thực tế (%)": "{:.1f}%",
+                    "Lỗ nếu chạm SL (đ)": "{:,.0f}",
+                    "Rủi ro / Tổng vốn (%)": "{:.2f}%",
                     "ROE FY (%)": "{:.2f}%",
                     "ROA FY (%)": "{:.2f}%",
                     "TT Doanh thu FY (%)": "{:+.2f}%",
@@ -683,7 +731,62 @@ with tab_bot:
                 na_rep="—",
             )
         )
-        st.dataframe(styled_rank, use_container_width=True, height=460, hide_index=True)
+        st.dataframe(styled_rank, use_container_width=True, height=440, hide_index=True)
+
+with tab_detail:
+    st.subheader("📈 Kiểm Tra Biến Động Lịch Sử & Tính Nhanh Rủi Ro Theo Số Lượng Cổ Phiếu")
+    if df_filtered.empty:
+        st.info("Không có mã nào trong bộ lọc hiện tại.")
+    else:
+        ticker_options = df_filtered["Mã CK"].tolist()
+        picked_sym = st.selectbox("Chọn mã cổ phiếu để soi lịch sử & mô phỏng lệnh:", options=ticker_options)
+        row_sel = df_filtered[df_filtered["Mã CK"] == picked_sym].iloc[0]
+
+        cur_price_k = float(row_sel["Giá Khớp"])
+        cur_atr_k = float(row_sel["ATR"]) if pd.notna(row_sel["ATR"]) and row_sel["ATR"] > 0 else cur_price_k * 0.02
+        sl_price_k = max(0.01, cur_price_k - atr_mult * cur_atr_k)
+        loss_per_share_vnd = max(0.0, (cur_price_k - sl_price_k) * 1000.0)
+        price_vnd_sel = cur_price_k * 1000.0
+
+        col_sim1, col_sim2, col_sim3 = st.columns(3)
+        custom_shares = col_sim1.number_input(
+            "Số lượng cổ phiếu dự kiến mua (CP):",
+            min_value=0,
+            max_value=10_000_000,
+            value=1000,
+            step=100,
+        )
+        custom_sl_k = col_sim2.number_input(
+            "Mức cắt lỗ tùy chỉnh (Nghìn đ):",
+            min_value=0.01,
+            max_value=max(1.0, cur_price_k * 2.0),
+            value=round(sl_price_k, 2),
+            step=0.1,
+        )
+        sim_loss_per_sh = max(0.0, (cur_price_k - custom_sl_k) * 1000.0)
+        sim_pos_vnd = custom_shares * price_vnd_sel
+        sim_loss_vnd = custom_shares * sim_loss_per_sh
+        sim_risk_of_cap = (sim_loss_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
+        sim_weight_of_cap = (sim_pos_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
+
+        col_sim3.metric(
+            "Lỗ ước tính nếu chạm cắt lỗ",
+            format_vnd_compact(sim_loss_vnd),
+            delta=f"{sim_risk_of_cap:.2f}% vốn | Tỷ trọng: {sim_weight_of_cap:.1f}%",
+        )
+
+        st.caption(
+            f"Giá trị vị thế dự kiến: **{format_vnd_compact(sim_pos_vnd)}** | "
+            f"Lỗ/CP: **{sim_loss_per_sh:,.0f} đ** (ATR gợi ý cắt lỗ: **{sl_price_k:.2f}k**, lỗ/CP ATR: **{loss_per_share_vnd:,.0f} đ**)"
+        )
+
+        df_ohlc = fetch_stock_ohlc(picked_sym, days=120)
+        if not df_ohlc.empty:
+            plot_df = df_ohlc.set_index("time")[["close"]].copy()
+            plot_df["Cắt lỗ ATR tham chiếu"] = round(sl_price_k, 2)
+            st.line_chart(plot_df, height=300)
+        else:
+            st.info("Chưa lấy được chuỗi giá lịch sử cho mã này lúc này.")
 
 with tab_overview:
     st.subheader(f"Danh Mục Toàn Bộ {len(all_sectors)} Lĩnh Vực & {len(all_industries)} Nhóm Ngành Chứng Khoán VN")
