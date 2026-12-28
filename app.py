@@ -132,6 +132,23 @@ def format_vnd_compact(amount: float) -> str:
     return f"{sign}{abs_val:,.0f} đ"
 
 
+def style_bot_action(val):
+    if "ƯU TIÊN MUA" in str(val):
+        return "color: #00C853; font-weight: bold;"
+    if "MUA THĂM DÒ" in str(val):
+        return "color: #38BDF8; font-weight: bold;"
+    if "TRÁNH" in str(val):
+        return "color: #FF3B30; font-weight: bold;"
+    return "color: #FACC15;"
+
+
+def render_styled_table(df_sub: pd.DataFrame, fmt_dict: dict, height: int = 300):
+    styler = df_sub.style.format(fmt_dict, na_rep="—")
+    if "Khuyến nghị Bot" in df_sub.columns:
+        styler = styler.map(style_bot_action, subset=["Khuyến nghị Bot"])
+    st.dataframe(styler, use_container_width=True, height=height, hide_index=True)
+
+
 # ==========================================
 # 1. LỚP DỮ LIỆU: BCTC CẢ NĂM + OHLC LỊCH SỬ
 # ==========================================
@@ -645,7 +662,7 @@ with tab_bot:
         st.markdown(
             f"""
             <div class="bot-box">
-              <div class="bot-header">💡 CÂN ĐO RỦI RO THEO VỐN ({format_vnd_compact(capital_vnd)}) & BCTC CẢ NĂM — {selected_group.upper()}</div>
+              <div class="bot-header">💡 TÓM TẮT KHUYẾN NGHỊ & RỦI RO THEO VỐN ({format_vnd_compact(capital_vnd)}) — {selected_group.upper()}</div>
               <div style="margin-bottom:10px; color:#CBD5E1;">
                 Khung quản trị: tối đa <b>{max_risk_per_trade_pct:.1f}% vốn/lệnh</b> ({format_vnd_compact(risk_budget_total)}), trần tỷ trọng <b>{max_weight_pct:.0f}%/mã</b>, cắt lỗ <b>{atr_mult:.2f}×ATR</b>:
               </div>
@@ -658,12 +675,9 @@ with tab_bot:
             unsafe_allow_html=True,
         )
 
-        st.markdown("### 📊 Bức Tranh Chất Lượng BCTC vs Mức Rủi Ro Trong Ngành")
-        chart_df = df_ranked[["Mã CK", "Điểm BCTC", "Rủi ro (%)", "Lỗ nếu chạm SL (đ)"]].set_index("Mã CK")
-        st.bar_chart(chart_df[["Điểm BCTC", "Rủi ro (%)"]], height=260)
-
-        st.markdown("### 📋 Bảng Xếp Hạng & Cân Đo Rủi Ro Chi Tiết")
-        show_cols = [
+        # BƯỚC 1: TÍN HIỆU & XẾP HẠNG
+        st.markdown("### 1️⃣ Bước 1 — Chấm Điểm & Tín Hiệu Ưu Tiên Trong Ngành")
+        cols_step1 = [
             "Hạng",
             "Mã CK",
             "Sàn",
@@ -672,6 +686,27 @@ with tab_bot:
             "Điểm BCTC",
             "Xác suất tăng (%)",
             "Rủi ro (%)",
+            "Khuyến nghị Bot",
+            "Luận điểm BCTC",
+        ]
+        render_styled_table(
+            df_ranked[cols_step1],
+            {
+                "Giá Khớp": "{:.2f}",
+                "% Ngày": "{:+.2f}%",
+                "Điểm BCTC": "{:.1f}",
+                "Xác suất tăng (%)": "{:.1f}%",
+                "Rủi ro (%)": "{:.1f}%",
+            },
+            height=280,
+        )
+
+        # BƯỚC 2: CÂN ĐO RỦI RO & PHÂN BỔ VỐN
+        st.markdown("### 2️⃣ Bước 2 — Cân Đo Rủi Ro & Phân Bổ Vốn Theo Danh Mục")
+        cols_step2 = [
+            "Hạng",
+            "Mã CK",
+            "Giá Khớp",
             "Cắt lỗ (Nghìn)",
             "Rủi ro/CP (đ)",
             "SL CP ước tính",
@@ -679,59 +714,75 @@ with tab_bot:
             "Tỷ trọng thực tế (%)",
             "Lỗ nếu chạm SL (đ)",
             "Rủi ro / Tổng vốn (%)",
-            "Khuyến nghị Bot",
             "Cảnh báo rủi ro",
-            "ROE FY (%)",
-            "ROA FY (%)",
-            "TT Doanh thu FY (%)",
-            "TT EPS FY (%)",
-            "P/E",
-            "P/B",
-            "Nợ/VCSH",
-            "Cổ tức (%)",
-            "Vốn hóa (Tỷ)",
         ]
+        render_styled_table(
+            df_ranked[cols_step2],
+            {
+                "Giá Khớp": "{:.2f}",
+                "Cắt lỗ (Nghìn)": "{:.2f}",
+                "Rủi ro/CP (đ)": "{:,.0f}",
+                "SL CP ước tính": "{:,.0f}",
+                "Vốn phân bổ (đ)": "{:,.0f}",
+                "Tỷ trọng thực tế (%)": "{:.1f}%",
+                "Lỗ nếu chạm SL (đ)": "{:,.0f}",
+                "Rủi ro / Tổng vốn (%)": "{:.2f}%",
+            },
+            height=280,
+        )
 
-        def style_bot_action(val):
-            if "ƯU TIÊN MUA" in str(val):
-                return "color: #00C853; font-weight: bold;"
-            if "MUA THĂM DÒ" in str(val):
-                return "color: #38BDF8; font-weight: bold;"
-            if "TRÁNH" in str(val):
-                return "color: #FF3B30; font-weight: bold;"
-            return "color: #FACC15;"
+        # BƯỚC 3 & 4: CHIA HAI BẢNG NHỎ ĐỂ SOI BCTC CẢ NĂM VÀ ĐỊNH GIÁ/THANH KHOẢN
+        col_bctc, col_val = st.columns(2)
 
-        styled_rank = (
-            df_ranked[show_cols]
-            .style.map(style_bot_action, subset=["Khuyến nghị Bot"])
-            .format(
+        with col_bctc:
+            st.markdown("### 3️⃣ Bước 3 — Sức Khỏe & Tăng Trưởng BCTC Cả Năm")
+            cols_step3 = [
+                "Hạng",
+                "Mã CK",
+                "ROE FY (%)",
+                "ROA FY (%)",
+                "TT Doanh thu FY (%)",
+                "TT EPS FY (%)",
+                "Nợ/VCSH",
+            ]
+            render_styled_table(
+                df_ranked[cols_step3],
                 {
-                    "Giá Khớp": "{:.2f}",
-                    "% Ngày": "{:+.2f}%",
-                    "Điểm BCTC": "{:.1f}",
-                    "Xác suất tăng (%)": "{:.1f}%",
-                    "Rủi ro (%)": "{:.1f}%",
-                    "Cắt lỗ (Nghìn)": "{:.2f}",
-                    "Rủi ro/CP (đ)": "{:,.0f}",
-                    "SL CP ước tính": "{:,.0f}",
-                    "Vốn phân bổ (đ)": "{:,.0f}",
-                    "Tỷ trọng thực tế (%)": "{:.1f}%",
-                    "Lỗ nếu chạm SL (đ)": "{:,.0f}",
-                    "Rủi ro / Tổng vốn (%)": "{:.2f}%",
                     "ROE FY (%)": "{:.2f}%",
                     "ROA FY (%)": "{:.2f}%",
                     "TT Doanh thu FY (%)": "{:+.2f}%",
                     "TT EPS FY (%)": "{:+.2f}%",
+                    "Nợ/VCSH": "{:.2f}",
+                },
+                height=280,
+            )
+
+        with col_val:
+            st.markdown("### 4️⃣ Bước 4 — Định Giá, Cổ Tức & Thanh Khoản")
+            cols_step4 = [
+                "Hạng",
+                "Mã CK",
+                "P/E",
+                "P/B",
+                "Cổ tức (%)",
+                "Khối lượng",
+                "Vốn hóa (Tỷ)",
+            ]
+            render_styled_table(
+                df_ranked[cols_step4],
+                {
                     "P/E": "{:.2f}",
                     "P/B": "{:.2f}",
-                    "Nợ/VCSH": "{:.2f}",
                     "Cổ tức (%)": "{:.2f}%",
+                    "Khối lượng": "{:,.0f}",
                     "Vốn hóa (Tỷ)": "{:,.1f}",
                 },
-                na_rep="—",
+                height=280,
             )
-        )
-        st.dataframe(styled_rank, use_container_width=True, height=440, hide_index=True)
+
+        st.markdown("### 📊 Biểu Đồ So Sánh Điểm BCTC vs Mức Rủi Ro Trong Ngành")
+        chart_df = df_ranked[["Mã CK", "Điểm BCTC", "Rủi ro (%)"]].set_index("Mã CK")
+        st.bar_chart(chart_df, height=250)
 
 with tab_detail:
     st.subheader("📈 Kiểm Tra Biến Động Lịch Sử & Tính Nhanh Rủi Ro Theo Số Lượng Cổ Phiếu")
