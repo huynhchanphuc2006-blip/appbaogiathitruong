@@ -45,6 +45,16 @@ st.markdown(
         margin-top: 8px;
         font-size: 13px;
     }
+    .chart-note {
+        background-color: #0F172A;
+        border-left: 3px solid #38BDF8;
+        padding: 10px 14px;
+        border-radius: 6px;
+        color: #CBD5E1;
+        font-size: 13px;
+        margin-top: 6px;
+        margin-bottom: 10px;
+    }
 </style>
 """,
     unsafe_allow_html=True,
@@ -107,7 +117,12 @@ INDUSTRY_VI_MAP = {
 def normalize_vn_price(val, default: float = 0.0) -> float:
     if val is None or pd.isna(val):
         return default
-    p = float(val)
+    try:
+        p = float(val)
+    except Exception:
+        return default
+    if not np.isfinite(p):
+        return default
     return p / 1000.0 if p > 500 else p
 
 
@@ -115,16 +130,18 @@ def safe_float(val, default=np.nan) -> float:
     try:
         if val is None or pd.isna(val):
             return default
-        return float(val)
+        f = float(val)
+        return f if np.isfinite(f) else default
     except Exception:
         return default
 
 
 def format_vnd_compact(amount: float) -> str:
-    if pd.isna(amount):
+    if amount is None or pd.isna(amount) or not np.isfinite(float(amount)):
         return "—"
-    abs_val = abs(float(amount))
-    sign = "-" if amount < 0 else ""
+    val = float(amount)
+    abs_val = abs(val)
+    sign = "-" if val < 0 else ""
     if abs_val >= 1_000_000_000:
         return f"{sign}{abs_val / 1_000_000_000:,.2f} tỷ đ"
     if abs_val >= 1_000_000:
@@ -143,8 +160,15 @@ def style_bot_action(val):
 
 
 def render_styled_table(df_sub: pd.DataFrame, fmt_dict: dict, height: int = 300):
-    styler = df_sub.style.format(fmt_dict, na_rep="—")
-    if "Khuyến nghị Bot" in df_sub.columns:
+    if df_sub is None or df_sub.empty:
+        st.info("Không có dữ liệu phù hợp để hiển thị.")
+        return
+    clean_sub = df_sub.copy()
+    for col, fmt in fmt_dict.items():
+        if col in clean_sub.columns and ("{:" in fmt):
+            clean_sub[col] = pd.to_numeric(clean_sub[col], errors="coerce")
+    styler = clean_sub.style.format(fmt_dict, na_rep="—")
+    if "Khuyến nghị Bot" in clean_sub.columns:
         styler = styler.map(style_bot_action, subset=["Khuyến nghị Bot"])
     st.dataframe(styler, use_container_width=True, height=height, hide_index=True)
 
@@ -185,10 +209,16 @@ def fetch_vn_market_with_fundamentals() -> pd.DataFrame:
     try:
         resp = requests.post(url, json=payload, headers=TV_HEADERS, timeout=18)
         resp.raise_for_status()
+        body = resp.json()
+        if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+            return pd.DataFrame()
+
         rows = []
-        for item in resp.json().get("data", []):
+        for item in body.get("data", []):
+            if not isinstance(item, dict):
+                continue
             d = item.get("d", [])
-            if len(d) < 18 or not d[0] or d[5] is None:
+            if not isinstance(d, list) or len(d) < 18 or not d[0] or d[5] is None:
                 continue
 
             sym = str(d[0]).upper().strip()
@@ -201,8 +231,10 @@ def fetch_vn_market_with_fundamentals() -> pd.DataFrame:
             ind_vi = INDUSTRY_VI_MAP.get(ind_raw, ind_raw)
 
             close_p = normalize_vn_price(d[5])
+            if close_p <= 0:
+                continue
             chg_pct = safe_float(d[6], 0.0)
-            vol = int(safe_float(d[7], 0.0))
+            vol = max(0, int(safe_float(d[7], 0.0)))
             mkt_cap_bil = safe_float(d[8], 0.0) / 1e9
             pe = safe_float(d[9], np.nan)
             pb = safe_float(d[10], np.nan)
@@ -255,18 +287,20 @@ def fetch_stock_ohlc(symbol: str, days: int = 120) -> pd.DataFrame:
         resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
         resp.raise_for_status()
         data = resp.json()
-        if data.get("s") == "ok" and data.get("t"):
-            df = pd.DataFrame({
-                "time": [datetime.fromtimestamp(int(t)) for t in data["t"]],
-                "open": [normalize_vn_price(x) for x in data["o"]],
-                "high": [normalize_vn_price(x) for x in data["h"]],
-                "low": [normalize_vn_price(x) for x in data["l"]],
-                "close": [normalize_vn_price(x) for x in data["c"]],
-                "volume": [int(float(x)) for x in data["v"]],
-            })
-            df = df[df["close"] > 0].reset_index(drop=True)
-            if not df.empty:
-                return df.tail(days).reset_index(drop=True)
+        if isinstance(data, dict) and data.get("s") == "ok" and data.get("t"):
+            n = len(data["t"])
+            if all(k in data and len(data[k]) == n for k in ["o", "h", "l", "c", "v"]) and n > 0:
+                df = pd.DataFrame({
+                    "time": [datetime.fromtimestamp(int(t)) for t in data["t"]],
+                    "open": [normalize_vn_price(x) for x in data["o"]],
+                    "high": [normalize_vn_price(x) for x in data["h"]],
+                    "low": [normalize_vn_price(x) for x in data["l"]],
+                    "close": [normalize_vn_price(x) for x in data["c"]],
+                    "volume": [max(0, int(safe_float(x, 0.0))) for x in data["v"]],
+                })
+                df = df[df["close"] > 0].reset_index(drop=True)
+                if not df.empty:
+                    return df.tail(days).reset_index(drop=True)
     except Exception:
         pass
     return pd.DataFrame()
@@ -288,12 +322,18 @@ def score_sector_peers(
     if df.empty:
         return df
 
-    med_roe = df["ROE FY (%)"].median() if df["ROE FY (%)"].notna().any() else 12.0
-    med_rev_g = df["TT Doanh thu FY (%)"].median() if df["TT Doanh thu FY (%)"].notna().any() else 8.0
-    med_eps_g = df["TT EPS FY (%)"].median() if df["TT EPS FY (%)"].notna().any() else 10.0
-    med_pe = df["P/E"].median() if df["P/E"].notna().any() else 12.0
-    med_pb = df["P/B"].median() if df["P/B"].notna().any() else 1.5
-    med_de = df["Nợ/VCSH"].median() if df["Nợ/VCSH"].notna().any() else 1.2
+    capital_vnd = max(0.0, float(safe_float(capital_vnd, 0.0)))
+    max_risk_per_trade_pct = max(0.0, float(safe_float(max_risk_per_trade_pct, 2.0)))
+    max_weight_pct = max(0.0, float(safe_float(max_weight_pct, 20.0)))
+    atr_mult = max(0.1, float(safe_float(atr_mult, 1.5)))
+    max_allowed_risk_pct = float(safe_float(max_allowed_risk_pct, 65.0))
+
+    med_roe = float(df["ROE FY (%)"].median()) if df["ROE FY (%)"].notna().any() else 12.0
+    med_rev_g = float(df["TT Doanh thu FY (%)"].median()) if df["TT Doanh thu FY (%)"].notna().any() else 8.0
+    med_eps_g = float(df["TT EPS FY (%)"].median()) if df["TT EPS FY (%)"].notna().any() else 10.0
+    med_pe = float(df["P/E"].median()) if df["P/E"].notna().any() else 12.0
+    med_pb = float(df["P/B"].median()) if df["P/B"].notna().any() else 1.5
+    med_de = float(df["Nợ/VCSH"].median()) if df["Nợ/VCSH"].notna().any() else 1.2
 
     scores = []
     win_probs = []
@@ -317,17 +357,17 @@ def score_sector_peers(
         note_list = []
         rm_list = []
 
-        roe = row["ROE FY (%)"]
-        roa = row["ROA FY (%)"]
-        rev_g = row["TT Doanh thu FY (%)"]
-        eps_g = row["TT EPS FY (%)"]
-        pe = row["P/E"]
-        pb = row["P/B"]
-        de = row["Nợ/VCSH"]
-        div_y = row["Cổ tức (%)"]
-        price = row["Giá Khớp"]
-        atr = row["ATR"]
-        vol = row["Khối lượng"]
+        roe = safe_float(row.get("ROE FY (%)"))
+        roa = safe_float(row.get("ROA FY (%)"))
+        rev_g = safe_float(row.get("TT Doanh thu FY (%)"))
+        eps_g = safe_float(row.get("TT EPS FY (%)"))
+        pe = safe_float(row.get("P/E"))
+        pb = safe_float(row.get("P/B"))
+        de = safe_float(row.get("Nợ/VCSH"))
+        div_y = safe_float(row.get("Cổ tức (%)"), 0.0)
+        price = safe_float(row.get("Giá Khớp"), 0.0)
+        atr = safe_float(row.get("ATR"), np.nan)
+        vol = safe_float(row.get("Khối lượng"), 0.0)
 
         if pd.notna(roe):
             if roe >= max(15.0, med_roe * 1.15):
@@ -357,23 +397,23 @@ def score_sector_peers(
             elif rev_g < -5.0:
                 pts -= 6
 
-        if pd.notna(pe) and pe > 0:
+        if pd.notna(pe) and pe > 0 and med_pe > 0:
             if pe <= med_pe * 0.85:
                 pts += 7
                 note_list.append(f"P/E {pe:.1f}x < ngành ({med_pe:.1f}x)")
             elif pe > med_pe * 1.6:
                 pts -= 6
-        if pd.notna(pb) and pb > 0:
+        if pd.notna(pb) and pb > 0 and med_pb > 0:
             if pb <= med_pb * 0.9:
                 pts += 5
             elif pb > med_pb * 1.8:
                 pts -= 4
 
-        if div_y >= 3.0:
+        if pd.notna(div_y) and div_y >= 3.0:
             pts += 4
 
         risk = 28.0
-        atr_pct = (atr / price * 100.0) if price > 0 else 2.5
+        atr_pct = (atr / price * 100.0) if (price > 0 and pd.notna(atr) and atr > 0) else 2.5
         risk += min(25.0, max(0.0, (atr_pct - 1.5) * 6.5))
 
         if not is_bank_sector and pd.notna(de):
@@ -420,7 +460,7 @@ def score_sector_peers(
         stop_p = max(0.01, price - atr_mult * eff_atr) if (price > 0 and pd.notna(eff_atr)) else np.nan
         risk_per_sh_vnd = max(0.0, (price - stop_p) * 1000.0) if (price > 0 and pd.notna(stop_p)) else np.nan
 
-        if "TRÁNH" in rec or not (price > 0):
+        if "TRÁNH" in rec or not (price > 0) or capital_vnd <= 0:
             alloc_pct = 0.0
             pos_vnd = 0.0
             shares = 0
@@ -440,10 +480,10 @@ def score_sector_peers(
                 shares = int(pos_vnd // price_vnd)
 
             actual_pos_vnd = shares * price_vnd if pd.notna(price_vnd) else 0.0
-            alloc_pct = round((actual_pos_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0, 1)
+            alloc_pct = round((actual_pos_vnd / capital_vnd * 100.0), 1)
             pos_vnd = round(actual_pos_vnd, 0)
             loss_vnd = round(shares * (risk_per_sh_vnd if pd.notna(risk_per_sh_vnd) else 0.0), 0)
-            cap_risk_pct = round((loss_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0, 2)
+            cap_risk_pct = round((loss_vnd / capital_vnd * 100.0), 2)
 
         scores.append(round(final_score, 1))
         win_probs.append(prob_up)
@@ -548,8 +588,8 @@ with st.sidebar:
 
     st.divider()
     st.subheader("🏭 Bộ Lọc Nhóm Ngành")
-    all_sectors = sorted(df_all["Lĩnh vực"].unique().tolist())
-    all_industries = sorted(df_all["Nhóm ngành"].unique().tolist())
+    all_sectors = sorted(df_all["Lĩnh vực"].dropna().unique().tolist())
+    all_industries = sorted(df_all["Nhóm ngành"].dropna().unique().tolist())
 
     filter_level = st.radio(
         "Chế độ lọc ngành:",
@@ -780,64 +820,120 @@ with tab_bot:
                 height=280,
             )
 
-        st.markdown("### 📊 Biểu Đồ So Sánh Điểm BCTC vs Mức Rủi Ro Trong Ngành")
-        chart_df = df_ranked[["Mã CK", "Điểm BCTC", "Rủi ro (%)"]].set_index("Mã CK")
-        st.bar_chart(chart_df, height=250)
+        # BIỂU ĐỒ TÁCH THANG ĐO + SỐ LIỆU RÕ RÀNG NGAY BÊN DƯỚI
+        st.markdown("### 📊 Biểu Đồ Điểm BCTC vs Rủi Ro & Bảng Số Liệu Đối Chiếu Nhanh")
+        show_all_chart = False
+        if len(df_ranked) > 15:
+            show_all_chart = st.checkbox(
+                f"Hiển thị toàn bộ {len(df_ranked)} mã trên biểu đồ (mặc định hiển thị Top 15 mã xếp hạng đầu để dễ đọc)",
+                value=False,
+            )
+        df_chart_src = df_ranked if show_all_chart else df_ranked.head(15)
+
+        best_score_row = df_chart_src.loc[df_chart_src["Điểm BCTC"].idxmax()]
+        lowest_risk_row = df_chart_src.loc[df_chart_src["Rủi ro (%)"].idxmin()]
+
+        st.markdown(
+            f"""
+            <div class="chart-note">
+              <b>Cách đọc nhanh:</b> <b>Điểm BCTC</b> càng cao càng tốt (thang 0–100); <b>Rủi ro (%)</b> càng thấp càng an toàn.
+              Trong nhóm đang hiển thị ({len(df_chart_src)} mã): cao điểm nhất là <b>{best_score_row['Mã CK']}</b> (<b>{best_score_row['Điểm BCTC']:.1f} điểm</b>),
+              rủi ro ước lượng thấp nhất là <b>{lowest_risk_row['Mã CK']}</b> (<b>{lowest_risk_row['Rủi ro (%)']:.1f}%</b>).
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        ch1, ch2 = st.columns(2)
+        with ch1:
+            st.caption("Điểm BCTC (thang 0–100 — càng cao càng tốt)")
+            df_sc_chart = df_chart_src.set_index("Mã CK")[["Điểm BCTC"]].dropna()
+            if not df_sc_chart.empty:
+                st.bar_chart(df_sc_chart, height=240)
+        with ch2:
+            st.caption("Rủi ro ước lượng (%) (càng thấp càng an toàn)")
+            df_rk_chart = df_chart_src.set_index("Mã CK")[["Rủi ro (%)"]].dropna()
+            if not df_rk_chart.empty:
+                st.bar_chart(df_rk_chart, height=240)
+
+        st.caption("📋 Số liệu đối chiếu trực tiếp dưới biểu đồ (đúng thứ tự đang hiển thị):")
+        cols_chart_ref = [
+            "Hạng",
+            "Mã CK",
+            "Điểm BCTC",
+            "Rủi ro (%)",
+            "Lỗ nếu chạm SL (đ)",
+            "Khuyến nghị Bot",
+        ]
+        render_styled_table(
+            df_chart_src[cols_chart_ref],
+            {
+                "Điểm BCTC": "{:.1f}",
+                "Rủi ro (%)": "{:.1f}%",
+                "Lỗ nếu chạm SL (đ)": "{:,.0f}",
+            },
+            height=260,
+        )
 
 with tab_detail:
     st.subheader("📈 Kiểm Tra Biến Động Lịch Sử & Tính Nhanh Rủi Ro Theo Số Lượng Cổ Phiếu")
     if df_filtered.empty:
         st.info("Không có mã nào trong bộ lọc hiện tại.")
     else:
-        ticker_options = df_filtered["Mã CK"].tolist()
+        ticker_options = df_filtered["Mã CK"].dropna().unique().tolist()
         picked_sym = st.selectbox("Chọn mã cổ phiếu để soi lịch sử & mô phỏng lệnh:", options=ticker_options)
-        row_sel = df_filtered[df_filtered["Mã CK"] == picked_sym].iloc[0]
-
-        cur_price_k = float(row_sel["Giá Khớp"])
-        cur_atr_k = float(row_sel["ATR"]) if pd.notna(row_sel["ATR"]) and row_sel["ATR"] > 0 else cur_price_k * 0.02
-        sl_price_k = max(0.01, cur_price_k - atr_mult * cur_atr_k)
-        loss_per_share_vnd = max(0.0, (cur_price_k - sl_price_k) * 1000.0)
-        price_vnd_sel = cur_price_k * 1000.0
-
-        col_sim1, col_sim2, col_sim3 = st.columns(3)
-        custom_shares = col_sim1.number_input(
-            "Số lượng cổ phiếu dự kiến mua (CP):",
-            min_value=0,
-            max_value=10_000_000,
-            value=1000,
-            step=100,
-        )
-        custom_sl_k = col_sim2.number_input(
-            "Mức cắt lỗ tùy chỉnh (Nghìn đ):",
-            min_value=0.01,
-            max_value=max(1.0, cur_price_k * 2.0),
-            value=round(sl_price_k, 2),
-            step=0.1,
-        )
-        sim_loss_per_sh = max(0.0, (cur_price_k - custom_sl_k) * 1000.0)
-        sim_pos_vnd = custom_shares * price_vnd_sel
-        sim_loss_vnd = custom_shares * sim_loss_per_sh
-        sim_risk_of_cap = (sim_loss_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
-        sim_weight_of_cap = (sim_pos_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
-
-        col_sim3.metric(
-            "Lỗ ước tính nếu chạm cắt lỗ",
-            format_vnd_compact(sim_loss_vnd),
-            delta=f"{sim_risk_of_cap:.2f}% vốn | Tỷ trọng: {sim_weight_of_cap:.1f}%",
-        )
-
-        st.caption(
-            f"Giá trị vị thế dự kiến: **{format_vnd_compact(sim_pos_vnd)}** | "
-            f"Lỗ/CP: **{sim_loss_per_sh:,.0f} đ** (ATR gợi ý cắt lỗ: **{sl_price_k:.2f}k**, lỗ/CP ATR: **{loss_per_share_vnd:,.0f} đ**)"
-        )
-
-        df_ohlc = fetch_stock_ohlc(picked_sym, days=120)
-        if not df_ohlc.empty:
-            plot_df = df_ohlc.set_index("time")[["close"]].copy()
-            plot_df["Cắt lỗ ATR tham chiếu"] = round(sl_price_k, 2)
-            st.line_chart(plot_df, height=300)
+        matched = df_filtered[df_filtered["Mã CK"] == picked_sym]
+        if matched.empty:
+            st.info("Không tìm thấy dữ liệu mã được chọn.")
         else:
-            st.info("Chưa lấy được chuỗi giá lịch sử cho mã này lúc này.")
+            row_sel = matched.iloc[0]
+
+            cur_price_k = max(0.01, float(safe_float(row_sel.get("Giá Khớp"), 0.01)))
+            raw_atr = safe_float(row_sel.get("ATR"), np.nan)
+            cur_atr_k = float(raw_atr) if (pd.notna(raw_atr) and raw_atr > 0) else (cur_price_k * 0.02)
+            sl_price_k = max(0.01, cur_price_k - atr_mult * cur_atr_k)
+            loss_per_share_vnd = max(0.0, (cur_price_k - sl_price_k) * 1000.0)
+            price_vnd_sel = cur_price_k * 1000.0
+
+            col_sim1, col_sim2, col_sim3 = st.columns(3)
+            custom_shares = col_sim1.number_input(
+                "Số lượng cổ phiếu dự kiến mua (CP):",
+                min_value=0,
+                max_value=10_000_000,
+                value=1000,
+                step=100,
+            )
+            custom_sl_k = col_sim2.number_input(
+                "Mức cắt lỗ tùy chỉnh (Nghìn đ):",
+                min_value=0.01,
+                max_value=max(1.0, cur_price_k * 2.0),
+                value=round(sl_price_k, 2),
+                step=0.1,
+            )
+            sim_loss_per_sh = max(0.0, (cur_price_k - custom_sl_k) * 1000.0)
+            sim_pos_vnd = custom_shares * price_vnd_sel
+            sim_loss_vnd = custom_shares * sim_loss_per_sh
+            sim_risk_of_cap = (sim_loss_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
+            sim_weight_of_cap = (sim_pos_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
+
+            col_sim3.metric(
+                "Lỗ ước tính nếu chạm cắt lỗ",
+                format_vnd_compact(sim_loss_vnd),
+                delta=f"{sim_risk_of_cap:.2f}% vốn | Tỷ trọng: {sim_weight_of_cap:.1f}%",
+            )
+
+            st.caption(
+                f"Giá trị vị thế dự kiến: **{format_vnd_compact(sim_pos_vnd)}** | "
+                f"Lỗ/CP: **{sim_loss_per_sh:,.0f} đ** (ATR gợi ý cắt lỗ: **{sl_price_k:.2f}k**, lỗ/CP ATR: **{loss_per_share_vnd:,.0f} đ**)"
+            )
+
+            df_ohlc = fetch_stock_ohlc(picked_sym, days=120)
+            if not df_ohlc.empty:
+                plot_df = df_ohlc.set_index("time")[["close"]].copy()
+                plot_df["Cắt lỗ ATR tham chiếu"] = round(sl_price_k, 2)
+                st.line_chart(plot_df, height=300)
+            else:
+                st.info("Chưa lấy được chuỗi giá lịch sử cho mã này lúc này.")
 
 with tab_overview:
     st.subheader(f"Danh Mục Toàn Bộ {len(all_sectors)} Lĩnh Vực & {len(all_industries)} Nhóm Ngành Chứng Khoán VN")
@@ -849,22 +945,19 @@ with tab_overview:
             ROE_FY_trung_vị=("ROE FY (%)", "median"),
             PE_trung_vị=("P/E", "median"),
             Rủi_ro_TB_ước_tính=("ATR", lambda s: round(float(s.dropna().mean()), 2) if s.dropna().any() else np.nan),
-            Mã_tiêu_biểu=("Mã CK", lambda s: ", ".join(s.head(5))),
+            Mã_tiêu_biểu=("Mã CK", lambda s: ", ".join(s.dropna().head(5))),
         )
         .sort_values(by="Tổng_vốn_hóa_Tỷ", ascending=False)
         .reset_index(drop=True)
     )
-    st.dataframe(
-        summary_ind.style.format(
-            {
-                "Tổng_vốn_hóa_Tỷ": "{:,.0f}",
-                "ROE_FY_trung_vị": "{:.2f}%",
-                "PE_trung_vị": "{:.2f}",
-                "Rủi_ro_TB_ước_tính": "{:.2f}",
-            },
-            na_rep="—",
-        ),
-        use_container_width=True,
+    render_styled_table(
+        summary_ind,
+        {
+            "Số_mã": "{:,.0f}",
+            "Tổng_vốn_hóa_Tỷ": "{:,.0f}",
+            "ROE_FY_trung_vị": "{:.2f}%",
+            "PE_trung_vị": "{:.2f}",
+            "Rủi_ro_TB_ước_tính": "{:.2f}",
+        },
         height=540,
-        hide_index=True,
     )
