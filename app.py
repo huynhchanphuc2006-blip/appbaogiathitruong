@@ -1,8 +1,17 @@
 from datetime import datetime, timedelta
+import os
+
+from google import genai
+from google.genai import types
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+
+try:
+    from streamlit.errors import StreamlitSecretNotFoundError
+except Exception:
+    StreamlitSecretNotFoundError = Exception
 
 st.set_page_config(
     page_title="VN Sector AI Bot - Trợ Lý Thị Trường & Cân Đo Rủi Ro",
@@ -27,6 +36,7 @@ st.markdown(
         padding: 18px 22px;
         color: #E5E7EB;
         margin-top: 8px;
+        margin-bottom: 14px;
     }
     .bot-header {
         color: #38BDF8;
@@ -43,6 +53,7 @@ st.markdown(
         padding: 10px 14px;
         color: #FCA5A5;
         margin-top: 8px;
+        margin-bottom: 10px;
         font-size: 13px;
     }
     .ok-box {
@@ -52,6 +63,7 @@ st.markdown(
         padding: 10px 14px;
         color: #86EFAC;
         margin-top: 8px;
+        margin-bottom: 10px;
         font-size: 13px;
     }
     .chart-note {
@@ -69,6 +81,153 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# ==========================================
+# CẤU HÌNH GEMINI AI & CHATS
+# ==========================================
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
+def get_secret(name: str, default: str = "") -> str:
+    """Lấy giá trị từ Streamlit Secrets hoặc biến môi trường."""
+    try:
+        val = st.secrets[name]
+        if val is not None and str(val).strip() != "":
+            return str(val).strip()
+    except (KeyError, StreamlitSecretNotFoundError, Exception):
+        pass
+
+    env_val = os.getenv(name, default)
+    return str(env_val).strip() if env_val is not None else default
+
+
+def get_api_key() -> str:
+    """Ưu tiên GOOGLE_API_KEY, dự phòng GEMINI_API_KEY."""
+    return get_secret("GOOGLE_API_KEY") or get_secret("GEMINI_API_KEY")
+
+
+@st.cache_resource(show_spinner=False)
+def _cached_genai_client(api_key: str) -> genai.Client:
+    return genai.Client(api_key=api_key)
+
+
+def get_ai_client():
+    api_key = get_api_key()
+    if not api_key:
+        return None
+    return _cached_genai_client(api_key)
+
+
+def build_market_context_text(
+    selected_group: str,
+    capital_vnd: float,
+    max_risk_per_trade_pct: float,
+    max_weight_pct: float,
+    atr_mult: float,
+    df_ranked: pd.DataFrame,
+    df_port: pd.DataFrame,
+    picked_sym: str,
+) -> str:
+    """Tổng hợp ngữ cảnh hiện tại của app để Chatbot trả lời bám sát dữ liệu."""
+    sector_csv = ""
+    if df_ranked is not None and not df_ranked.empty:
+        cols = [
+            "Hạng",
+            "Mã CK",
+            "Giá Khớp",
+            "% Ngày",
+            "Điểm BCTC",
+            "Xác suất tăng (%)",
+            "Rủi ro (%)",
+            "Khuyến nghị Bot",
+            "SL CP ước tính",
+            "Vốn phân bổ (đ)",
+            "Cắt lỗ (Nghìn)",
+            "Lỗ nếu chạm SL (đ)",
+            "ROE FY (%)",
+            "P/E",
+            "P/B",
+        ]
+        avail_cols = [c for c in cols if c in df_ranked.columns]
+        sector_csv = df_ranked[avail_cols].head(8).to_csv(index=False)
+
+    port_csv = ""
+    if df_port is not None and not df_port.empty:
+        p_cols = [
+            "Mã CK",
+            "Số lượng CP",
+            "Giá vốn (Nghìn)",
+            "Giá hiện tại (Nghìn)",
+            "Lãi/Lỗ (%)",
+            "Tỷ trọng / Vốn (%)",
+            "Cắt lỗ áp dụng (Nghìn)",
+            "Lỗ nếu chạm SL (đ)",
+            "Trạng thái quản trị",
+        ]
+        avail_p = [c for c in p_cols if c in df_port.columns]
+        port_csv = df_port[avail_p].to_csv(index=False)
+
+    return (
+        f"Thời điểm: {datetime.now().strftime('%H:%M %d/%m/%Y')}\n"
+        f"Tổng vốn giao dịch: {format_vnd_compact(capital_vnd)}\n"
+        f"Rủi ro tối đa mỗi lệnh: {max_risk_per_trade_pct:.1f}% vốn | "
+        f"Trần tỷ trọng 1 mã: {max_weight_pct:.1f}% vốn | Hệ số cắt lỗ: {atr_mult:.2f}x ATR\n"
+        f"Nhóm ngành đang chọn: {selected_group} | Mã đang soi chi tiết: {picked_sym}\n\n"
+        f"TOP MÃ TRONG NHÓM NGÀNH:\n{sector_csv or 'Chưa có dữ liệu'}\n\n"
+        f"DANH MỤC ĐANG NẮM GIỮ:\n{port_csv or 'Chưa có dữ liệu'}"
+    )
+
+
+def ask_gemini_chatbot(user_message: str, chat_history: list, context_text: str) -> str:
+    """Gửi tin nhắn kèm lịch sử hội thoại và ngữ cảnh thị trường tới Gemini."""
+    client = get_ai_client()
+    if client is None:
+        return (
+            "⚠️ Chưa tìm thấy `GOOGLE_API_KEY` (hoặc `GEMINI_API_KEY`). "
+            "Hãy thêm key vào `.streamlit/secrets.toml` hoặc biến môi trường rồi thử lại."
+        )
+
+    system_prompt = (
+        "Bạn là trợ lý phân tích cổ phiếu Việt Nam và quản trị rủi ro danh mục cho ứng dụng VN Sector AI Bot. "
+        "Hãy trả lời ngắn gọn, rõ ràng, thực tế bằng tiếng Việt. "
+        "Dựa vào dữ liệu ngữ cảnh được cung cấp để giải thích luận điểm BCTC, rủi ro cắt lỗ, "
+        "tỷ trọng vốn và gợi ý kịch bản kiểm soát rủi ro. Luôn nhấn mạnh thông tin chỉ mang tính "
+        "tham khảo hỗ trợ quyết định, không phải tư vấn đầu tư tài chính bắt buộc."
+    )
+
+    contents = []
+    # Giới hạn 10 lượt gần nhất để giữ độ trễ thấp và tiết kiệm token
+    for msg in chat_history[-10:]:
+        role = msg.get("role")
+        text = str(msg.get("content", "")).strip()
+        if not text:
+            continue
+        if role == "user":
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=text)]))
+        elif role == "assistant":
+            contents.append(types.Content(role="model", parts=[types.Part.from_text(text=text)]))
+
+    prompt_with_ctx = (
+        f"[NGỮ CẢNH DỮ LIỆU HIỆN TẠI]\n{context_text}\n\n"
+        f"[CÂU HỎI CỦA NGƯỜI DÙNG]\n{user_message}"
+    )
+    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt_with_ctx)]))
+
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+            ),
+        )
+        return (response.text or "").strip() or "Mô hình không trả về nội dung văn bản."
+    except Exception as e:
+        return f"❌ Lỗi gọi Gemini API (`{GEMINI_MODEL}`): {e}"
+
+
+# ==========================================
+# HẰNG SỐ & ĐỊNH DẠNG THỊ TRƯỜNG VN
+# ==========================================
 TV_HEADERS = {
     "User-Agent": "Mozilla/5.0",
     "Content-Type": "application/json",
@@ -179,7 +338,7 @@ def style_pnl(val):
     return "color: #CBD5E1;"
 
 
-def render_styled_table(df_sub: pd.DataFrame, fmt_dict: dict, height: int = 300, pnl_cols: list = None):
+def render_styled_table(df_sub: pd.DataFrame, fmt_dict: dict, height: int = 320, pnl_cols: list = None):
     if df_sub is None or df_sub.empty:
         st.info("Không có dữ liệu phù hợp để hiển thị.")
         return
@@ -545,11 +704,22 @@ def score_sector_peers(
 # ==========================================
 # 3. LỚP QUẢN LÝ DANH MỤC CÁ NHÂN ĐANG NẮM GIỮ
 # ==========================================
-def init_portfolio_state():
+def init_session_state():
     if "personal_holdings" not in st.session_state:
         st.session_state["personal_holdings"] = [
             {"Mã CK": "VCB", "Số lượng CP": 1000, "Giá vốn (Nghìn)": 90.0, "Cắt lỗ riêng (Nghìn)": 0.0},
             {"Mã CK": "HPG", "Số lượng CP": 2000, "Giá vốn (Nghìn)": 26.5, "Cắt lỗ riêng (Nghìn)": 0.0},
+        ]
+    if "chat_messages" not in st.session_state:
+        st.session_state["chat_messages"] = [
+            {
+                "role": "assistant",
+                "content": (
+                    f"Xin chào! Tôi là Trợ lý AI (**`{GEMINI_MODEL}`**). "
+                    "Bạn có thể hỏi về top cổ phiếu trong ngành đang lọc, mức cắt lỗ theo ATR, "
+                    "hoặc kiểm tra mức độ tập trung vốn và rủi ro trong danh mục cá nhân."
+                ),
+            }
         ]
 
 
@@ -641,7 +811,7 @@ def build_portfolio_risk_df(
     return pd.DataFrame(rows)
 
 
-init_portfolio_state()
+init_session_state()
 
 # ==========================================
 # SIDEBAR: NHẬP VỐN, LỌC NGÀNH & QUẢN TRỊ RỦI RO
@@ -658,6 +828,11 @@ if df_all.empty:
 with st.sidebar:
     st.title("🏦 Trợ Lý Market VN")
     st.caption(f"Cập nhật: {datetime.now().strftime('%H:%M:%S - %d/%m/%Y')}")
+    if get_ai_client() is not None:
+        st.caption(f"🤖 Gemini sẵn sàng: `{GEMINI_MODEL}`")
+    else:
+        st.caption("⚠️ Chưa có `GOOGLE_API_KEY` (Chatbot ở chế độ nhắc cấu hình)")
+
     if st.button("🔄 Cập nhật BCTC & Giá ngành", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
@@ -763,25 +938,36 @@ with st.sidebar:
 # ==========================================
 st.title("🤖 Trợ Lý Market VN — Phân Tích Ngành, BCTC Cả Năm & Cân Đo Rủi Ro")
 
-tab_bot, tab_portfolio, tab_detail, tab_overview = st.tabs([
+tab_bot, tab_portfolio, tab_detail, tab_overview, tab_chat = st.tabs([
     f"🏆 Cân Đo & So Sánh Ngành: {selected_group}",
     "💼 Danh Mục Cá Nhân & Quản Trị Rủi Ro",
     "📈 Soi Chi Tiết Mã & Vùng Cắt Lỗ",
     f"🗂️ Toàn Cảnh {len(all_industries)} Nhóm Ngành",
+    "💬 Chatbot Gemini AI",
 ])
 
-with tab_bot:
-    is_bank = "Bank" in selected_group or "Ngân hàng" in selected_group
-    df_ranked = score_sector_peers(
-        df_filtered,
-        is_bank_sector=is_bank,
-        capital_vnd=capital_vnd,
-        max_risk_per_trade_pct=max_risk_per_trade_pct,
-        max_weight_pct=max_weight_pct,
-        atr_mult=atr_mult,
-        max_allowed_risk_pct=max_allowed_risk_pct,
-    )
+is_bank = "Bank" in selected_group or "Ngân hàng" in selected_group
+df_ranked = score_sector_peers(
+    df_filtered,
+    is_bank_sector=is_bank,
+    capital_vnd=capital_vnd,
+    max_risk_per_trade_pct=max_risk_per_trade_pct,
+    max_weight_pct=max_weight_pct,
+    atr_mult=atr_mult,
+    max_allowed_risk_pct=max_allowed_risk_pct,
+)
 
+df_port_preview = build_portfolio_risk_df(
+    st.session_state["personal_holdings"],
+    df_all,
+    capital_vnd=capital_vnd,
+    max_risk_per_trade_pct=max_risk_per_trade_pct,
+    max_weight_pct=max_weight_pct,
+    atr_mult=atr_mult,
+)
+
+# --- TAB 1: CÂN ĐO & SO SÁNH NGÀNH ---
+with tab_bot:
     if df_ranked.empty:
         st.warning("Nhóm ngành này hiện chưa có mã đạt điều kiện lọc.")
     else:
@@ -792,10 +978,26 @@ with tab_bot:
         total_sl_risk_pct = (total_sl_loss_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
 
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Tổng vốn nhập", format_vnd_compact(capital_vnd), delta=f"Ngân sách rủi ro/lệnh: {format_vnd_compact(risk_budget_total)}")
-        c2.metric("Ứng viên #1 ngành", f"{top1['Mã CK']} ({top1['Sàn']})", delta=f"Điểm BCTC: {top1['Điểm BCTC']}/100")
-        c3.metric("Lỗ ước tính #1 (nếu chạm SL)", format_vnd_compact(top1["Lỗ nếu chạm SL (đ)"]), delta=f"{top1['Rủi ro / Tổng vốn (%)']:.2f}% tổng vốn")
-        c4.metric("Tổng vốn đề xuất (ngành)", format_vnd_compact(total_alloc_vnd), delta=f"Tổng lỗ nếu tất cả chạm SL: {total_sl_risk_pct:.2f}% vốn")
+        c1.metric(
+            "Tổng vốn nhập",
+            format_vnd_compact(capital_vnd),
+            delta=f"Ngân sách rủi ro/lệnh: {format_vnd_compact(risk_budget_total)}",
+        )
+        c2.metric(
+            "Ứng viên #1 ngành",
+            f"{top1['Mã CK']} ({top1['Sàn']})",
+            delta=f"Điểm BCTC: {top1['Điểm BCTC']}/100",
+        )
+        c3.metric(
+            "Lỗ ước tính #1 (nếu chạm SL)",
+            format_vnd_compact(top1["Lỗ nếu chạm SL (đ)"]),
+            delta=f"{top1['Rủi ro / Tổng vốn (%)']:.2f}% tổng vốn",
+        )
+        c4.metric(
+            "Tổng vốn đề xuất (ngành)",
+            format_vnd_compact(total_alloc_vnd),
+            delta=f"Tổng lỗ nếu tất cả chạm SL: {total_sl_risk_pct:.2f}% vốn",
+        )
 
         if capital_vnd <= 0:
             st.markdown(
@@ -828,22 +1030,19 @@ with tab_bot:
         st.markdown(
             f"""
             <div class="bot-box">
-              <div class="bot-header">💡 TÓM TẮT KHUYẾN NGHỊ & RỦI RO THEO VỐN ({format_vnd_compact(capital_vnd)}) — {selected_group.upper()}</div>
-              <div style="margin-bottom:10px; color:#CBD5E1;">
-                Khung quản trị: tối đa <b>{max_risk_per_trade_pct:.1f}% vốn/lệnh</b> ({format_vnd_compact(risk_budget_total)}), trần tỷ trọng <b>{max_weight_pct:.0f}%/mã</b>, cắt lỗ <b>{atr_mult:.2f}×ATR</b>:
-              </div>
-              {rec_lines}
-              <div style="margin-top:10px; font-size:12px; color:#94A3B8;">
-                * Lưu ý: Số liệu phục vụ mô phỏng và quản trị rủi ro tham khảo, không tự động đặt lệnh và không phải lời khuyên đầu tư.
-              </div>
+                <div class="bot-header">💡 Gợi Ý Phân Bổ & Kiểm Soát Rủi Ro — {selected_group}</div>
+                {rec_lines}
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-        # BƯỚC 1: TÍN HIỆU & XẾP HẠNG
-        st.markdown("### 1️⃣ Bước 1 — Chấm Điểm & Tín Hiệu Ưu Tiên Trong Ngành")
-        cols_step1 = [
+        st.markdown(
+            '<div class="chart-note">📊 <b>Bảng xếp hạng & phân bổ vốn theo rủi ro:</b> Cắt lỗ tính theo <code>Giá khớp - Hệ số ATR × ATR</code>, khối lượng làm tròn theo lô 100 CP trên sàn VN.</div>',
+            unsafe_allow_html=True,
+        )
+
+        cols_show = [
             "Hạng",
             "Mã CK",
             "Sàn",
@@ -853,411 +1052,223 @@ with tab_bot:
             "Xác suất tăng (%)",
             "Rủi ro (%)",
             "Khuyến nghị Bot",
-            "Luận điểm BCTC",
-        ]
-        render_styled_table(
-            df_ranked[cols_step1],
-            {
-                "Giá Khớp": "{:.2f}",
-                "% Ngày": "{:+.2f}%",
-                "Điểm BCTC": "{:.1f}",
-                "Xác suất tăng (%)": "{:.1f}%",
-                "Rủi ro (%)": "{:.1f}%",
-            },
-            height=280,
-        )
-
-        # BƯỚC 2: CÂN ĐO RỦI RO & PHÂN BỔ VỐN
-        st.markdown("### 2️⃣ Bước 2 — Cân Đo Rủi Ro & Phân Bổ Vốn Theo Danh Mục")
-        cols_step2 = [
-            "Hạng",
-            "Mã CK",
-            "Giá Khớp",
-            "Cắt lỗ (Nghìn)",
-            "Rủi ro/CP (đ)",
             "SL CP ước tính",
             "Vốn phân bổ (đ)",
             "Tỷ trọng thực tế (%)",
-            "Lỗ nếu chạm SL (đ)",
-            "Rủi ro / Tổng vốn (%)",
-            "Cảnh báo rủi ro",
-        ]
-        render_styled_table(
-            df_ranked[cols_step2],
-            {
-                "Giá Khớp": "{:.2f}",
-                "Cắt lỗ (Nghìn)": "{:.2f}",
-                "Rủi ro/CP (đ)": "{:,.0f}",
-                "SL CP ước tính": "{:,.0f}",
-                "Vốn phân bổ (đ)": "{:,.0f}",
-                "Tỷ trọng thực tế (%)": "{:.1f}%",
-                "Lỗ nếu chạm SL (đ)": "{:,.0f}",
-                "Rủi ro / Tổng vốn (%)": "{:.2f}%",
-            },
-            height=280,
-        )
-
-        # BƯỚC 3 & 4: CHIA HAI BẢNG NHỎ ĐỂ SOI BCTC CẢ NĂM VÀ ĐỊNH GIÁ/THANH KHOẢN
-        col_bctc, col_val = st.columns(2)
-
-        with col_bctc:
-            st.markdown("### 3️⃣ Bước 3 — Sức Khỏe & Tăng Trưởng BCTC Cả Năm")
-            cols_step3 = [
-                "Hạng",
-                "Mã CK",
-                "ROE FY (%)",
-                "ROA FY (%)",
-                "TT Doanh thu FY (%)",
-                "TT EPS FY (%)",
-                "Nợ/VCSH",
-            ]
-            render_styled_table(
-                df_ranked[cols_step3],
-                {
-                    "ROE FY (%)": "{:.2f}%",
-                    "ROA FY (%)": "{:.2f}%",
-                    "TT Doanh thu FY (%)": "{:+.2f}%",
-                    "TT EPS FY (%)": "{:+.2f}%",
-                    "Nợ/VCSH": "{:.2f}",
-                },
-                height=280,
-            )
-
-        with col_val:
-            st.markdown("### 4️⃣ Bước 4 — Định Giá, Cổ Tức & Thanh Khoản")
-            cols_step4 = [
-                "Hạng",
-                "Mã CK",
-                "P/E",
-                "P/B",
-                "Cổ tức (%)",
-                "Khối lượng",
-                "Vốn hóa (Tỷ)",
-            ]
-            render_styled_table(
-                df_ranked[cols_step4],
-                {
-                    "P/E": "{:.2f}",
-                    "P/B": "{:.2f}",
-                    "Cổ tức (%)": "{:.2f}%",
-                    "Khối lượng": "{:,.0f}",
-                    "Vốn hóa (Tỷ)": "{:,.1f}",
-                },
-                height=280,
-            )
-
-        # BIỂU ĐỒ TÁCH THANG ĐO + SỐ LIỆU RÕ RÀNG NGAY BÊN DƯỚI
-        st.markdown("### 📊 Biểu Đồ Điểm BCTC vs Rủi Ro & Bảng Số Liệu Đối Chiếu Nhanh")
-        show_all_chart = False
-        if len(df_ranked) > 15:
-            show_all_chart = st.checkbox(
-                f"Hiển thị toàn bộ {len(df_ranked)} mã trên biểu đồ (mặc định hiển thị Top 15 mã xếp hạng đầu để dễ đọc)",
-                value=False,
-            )
-        df_chart_src = df_ranked if show_all_chart else df_ranked.head(15)
-
-        best_score_row = df_chart_src.loc[df_chart_src["Điểm BCTC"].idxmax()]
-        lowest_risk_row = df_chart_src.loc[df_chart_src["Rủi ro (%)"].idxmin()]
-
-        st.markdown(
-            f"""
-            <div class="chart-note">
-              <b>Cách đọc nhanh:</b> <b>Điểm BCTC</b> càng cao càng tốt (thang 0–100); <b>Rủi ro (%)</b> càng thấp càng an toàn.
-              Trong nhóm đang hiển thị ({len(df_chart_src)} mã): cao điểm nhất là <b>{best_score_row['Mã CK']}</b> (<b>{best_score_row['Điểm BCTC']:.1f} điểm</b>),
-              rủi ro ước lượng thấp nhất là <b>{lowest_risk_row['Mã CK']}</b> (<b>{lowest_risk_row['Rủi ro (%)']:.1f}%</b>).
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        ch1, ch2 = st.columns(2)
-        with ch1:
-            st.caption("Điểm BCTC (thang 0–100 — càng cao càng tốt)")
-            df_sc_chart = df_chart_src.set_index("Mã CK")[["Điểm BCTC"]].dropna()
-            if not df_sc_chart.empty:
-                st.bar_chart(df_sc_chart, height=240)
-        with ch2:
-            st.caption("Rủi ro ước lượng (%) (càng thấp càng an toàn)")
-            df_rk_chart = df_chart_src.set_index("Mã CK")[["Rủi ro (%)"]].dropna()
-            if not df_rk_chart.empty:
-                st.bar_chart(df_rk_chart, height=240)
-
-        st.caption("📋 Số liệu đối chiếu trực tiếp dưới biểu đồ (đúng thứ tự đang hiển thị):")
-        cols_chart_ref = [
-            "Hạng",
-            "Mã CK",
-            "Điểm BCTC",
-            "Rủi ro (%)",
-            "Lỗ nếu chạm SL (đ)",
-            "Khuyến nghị Bot",
-        ]
-        render_styled_table(
-            df_chart_src[cols_chart_ref],
-            {
-                "Điểm BCTC": "{:.1f}",
-                "Rủi ro (%)": "{:.1f}%",
-                "Lỗ nếu chạm SL (đ)": "{:,.0f}",
-            },
-            height=260,
-        )
-
-with tab_portfolio:
-    st.subheader("💼 Sổ Nắm Giữ Cá Nhân & Kiểm Soát Rủi Ro Danh Mục")
-
-    all_syms = sorted(df_all["Mã CK"].dropna().unique().tolist())
-
-    with st.form("add_holding_form", clear_on_submit=True):
-        f1, f2, f3, f4, f5 = st.columns([2, 1.5, 1.5, 1.5, 1.2])
-        new_sym = f1.selectbox("Chọn mã nắm giữ:", options=all_syms, index=all_syms.index("VCB") if "VCB" in all_syms else 0)
-        new_qty = f2.number_input("Số lượng CP:", min_value=1, max_value=100_000_000, value=500, step=100)
-        default_px = float(df_all.loc[df_all["Mã CK"] == new_sym, "Giá Khớp"].iloc[0]) if new_sym in all_syms else 25.0
-        new_cost = f3.number_input("Giá vốn (Nghìn đ):", min_value=0.01, max_value=10_000.0, value=round(default_px, 2), step=0.1)
-        new_sl = f4.number_input("Cắt lỗ riêng (0 = dùng ATR):", min_value=0.0, max_value=10_000.0, value=0.0, step=0.1)
-        submitted = f5.form_submit_button("➕ Lưu / Cập nhật", use_container_width=True)
-
-        if submitted:
-            sym_clean = str(new_sym).upper().strip()
-            updated = False
-            for h in st.session_state["personal_holdings"]:
-                if h["Mã CK"] == sym_clean:
-                    h["Số lượng CP"] = int(new_qty)
-                    h["Giá vốn (Nghìn)"] = float(new_cost)
-                    h["Cắt lỗ riêng (Nghìn)"] = float(new_sl)
-                    updated = True
-                    break
-            if not updated:
-                st.session_state["personal_holdings"].append({
-                    "Mã CK": sym_clean,
-                    "Số lượng CP": int(new_qty),
-                    "Giá vốn (Nghìn)": float(new_cost),
-                    "Cắt lỗ riêng (Nghìn)": float(new_sl),
-                })
-            st.rerun()
-
-    act_c1, act_c2, act_c3 = st.columns([1.5, 2, 2.5])
-    if act_c1.button("🗑️ Xóa toàn bộ danh mục", use_container_width=True):
-        st.session_state["personal_holdings"] = []
-        st.rerun()
-
-    uploaded_csv = act_c2.file_uploader("Tải danh mục từ file CSV:", type=["csv"], label_visibility="collapsed")
-    if uploaded_csv is not None:
-        try:
-            df_up = pd.read_csv(uploaded_csv)
-            req_cols = {"Mã CK", "Số lượng CP", "Giá vốn (Nghìn)"}
-            if req_cols.issubset(set(df_up.columns)):
-                imported = []
-                for _, r in df_up.iterrows():
-                    s_up = str(r["Mã CK"]).upper().strip()
-                    q_up = int(safe_float(r["Số lượng CP"], 0))
-                    c_up = float(safe_float(r["Giá vốn (Nghìn)"], 0.0))
-                    sl_up = float(safe_float(r.get("Cắt lỗ riêng (Nghìn)"), 0.0))
-                    if s_up and q_up > 0 and c_up > 0:
-                        imported.append({
-                            "Mã CK": s_up,
-                            "Số lượng CP": q_up,
-                            "Giá vốn (Nghìn)": c_up,
-                            "Cắt lỗ riêng (Nghìn)": max(0.0, sl_up),
-                        })
-                if imported:
-                    st.session_state["personal_holdings"] = imported
-                    st.rerun()
-            else:
-                st.warning("File CSV cần có các cột: Mã CK, Số lượng CP, Giá vốn (Nghìn).")
-        except Exception:
-            st.warning("Không đọc được file CSV đã tải lên.")
-
-    df_port = build_portfolio_risk_df(
-        st.session_state["personal_holdings"],
-        df_all,
-        capital_vnd=capital_vnd,
-        max_risk_per_trade_pct=max_risk_per_trade_pct,
-        max_weight_pct=max_weight_pct,
-        atr_mult=atr_mult,
-    )
-
-    if df_port.empty:
-        st.info("Danh mục cá nhân hiện đang trống. Hãy thêm mã cổ phiếu ở biểu mẫu phía trên để theo dõi vị thế và rủi ro.")
-    else:
-        tot_val_vnd = float(df_port["Giá trị hiện tại (đ)"].sum())
-        tot_pnl_vnd = float(df_port["Lãi/Lỗ tạm tính (đ)"].sum())
-        tot_cost_vnd = tot_val_vnd - tot_pnl_vnd
-        tot_pnl_pct = (tot_pnl_vnd / tot_cost_vnd * 100.0) if tot_cost_vnd > 0 else 0.0
-        tot_port_sl_vnd = float(df_port["Lỗ nếu chạm SL (đ)"].sum())
-        tot_port_sl_pct = (tot_port_sl_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
-        port_weight_pct = (tot_val_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
-
-        p1, p2, p3, p4 = st.columns(4)
-        p1.metric("Giá trị danh mục đang giữ", format_vnd_compact(tot_val_vnd), delta=f"{port_weight_pct:.1f}% tổng vốn")
-        p2.metric("Lãi/Lỗ tạm tính", format_vnd_compact(tot_pnl_vnd), delta=f"{tot_pnl_pct:+.2f}%")
-        p3.metric("Tổng lỗ ước tính nếu chạm SL", format_vnd_compact(tot_port_sl_vnd), delta=f"{tot_port_sl_pct:.2f}% tổng vốn")
-        p4.metric("Số mã đang nắm giữ", f"{len(df_port)} mã", delta=f"Ngân sách rủi ro/lệnh: {format_vnd_compact(capital_vnd * max_risk_per_trade_pct / 100.0)}")
-
-        has_alerts = df_port["Trạng thái quản trị"].str.contains("Vượt|chạm", regex=True).any()
-        if has_alerts:
-            st.markdown(
-                '<div class="warn-box">⚠️ Có mã trong danh mục đang chạm vùng cắt lỗ, vượt trần tỷ trọng hoặc vượt ngân sách rủi ro/lệnh — hãy rà soát cột <b>Trạng thái quản trị</b> bên dưới.</div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            st.markdown(
-                '<div class="ok-box">✅ Các vị thế đang nắm giữ nằm trong giới hạn tỷ trọng và ngân sách rủi ro thiết lập.</div>',
-                unsafe_allow_html=True,
-            )
-
-        st.markdown("#### 📋 Bảng 1 — Hiệu Quả Vị Thế & Tỷ Trọng Danh Mục")
-        cols_p1 = [
-            "Mã CK",
-            "Nhóm ngành",
-            "Số lượng CP",
-            "Giá vốn (Nghìn)",
-            "Giá hiện tại (Nghìn)",
-            "Giá trị hiện tại (đ)",
-            "Lãi/Lỗ tạm tính (đ)",
-            "Lãi/Lỗ (%)",
-            "Tỷ trọng / Vốn (%)",
-        ]
-        render_styled_table(
-            df_port[cols_p1],
-            {
-                "Số lượng CP": "{:,.0f}",
-                "Giá vốn (Nghìn)": "{:.2f}",
-                "Giá hiện tại (Nghìn)": "{:.2f}",
-                "Giá trị hiện tại (đ)": "{:,.0f}",
-                "Lãi/Lỗ tạm tính (đ)": "{:+,.0f}",
-                "Lãi/Lỗ (%)": "{:+.2f}%",
-                "Tỷ trọng / Vốn (%)": "{:.1f}%",
-            },
-            height=250,
-            pnl_cols=["Lãi/Lỗ tạm tính (đ)", "Lãi/Lỗ (%)"],
-        )
-
-        st.markdown("#### 🛡️ Bảng 2 — Cắt Lỗ, Mức Lỗ Tối Đa & Cảnh Báo Rủi Ro Từng Mã")
-        cols_p2 = [
-            "Mã CK",
-            "Giá hiện tại (Nghìn)",
-            "Cắt lỗ áp dụng (Nghìn)",
-            "Nguồn SL",
+            "Cắt lỗ (Nghìn)",
             "Lỗ nếu chạm SL (đ)",
             "Rủi ro / Tổng vốn (%)",
             "ROE FY (%)",
             "P/E",
-            "Trạng thái quản trị",
+            "P/B",
+            "Cảnh báo rủi ro",
+            "Luận điểm BCTC",
         ]
-        render_styled_table(
-            df_port[cols_p2],
-            {
-                "Giá hiện tại (Nghìn)": "{:.2f}",
-                "Cắt lỗ áp dụng (Nghìn)": "{:.2f}",
-                "Lỗ nếu chạm SL (đ)": "{:,.0f}",
-                "Rủi ro / Tổng vốn (%)": "{:.2f}%",
-                "ROE FY (%)": "{:.2f}%",
-                "P/E": "{:.2f}",
-            },
-            height=250,
-        )
+        fmt_dict = {
+            "Giá Khớp": "{:,.2f}",
+            "% Ngày": "{:+.2f}%",
+            "Điểm BCTC": "{:.1f}",
+            "Xác suất tăng (%)": "{:.1f}%",
+            "Rủi ro (%)": "{:.1f}%",
+            "SL CP ước tính": "{:,.0f}",
+            "Vốn phân bổ (đ)": "{:,.0f}",
+            "Tỷ trọng thực tế (%)": "{:.1f}%",
+            "Cắt lỗ (Nghìn)": "{:,.2f}",
+            "Lỗ nếu chạm SL (đ)": "{:,.0f}",
+            "Rủi ro / Tổng vốn (%)": "{:.2f}%",
+            "ROE FY (%)": "{:.2f}%",
+            "P/E": "{:.2f}",
+            "P/B": "{:.2f}",
+        }
+        render_styled_table(df_ranked[cols_show], fmt_dict, height=420, pnl_cols=["% Ngày"])
 
-        # Thao tác xóa nhanh 1 mã
-        del_syms = df_port["Mã CK"].tolist()
-        del_c1, del_c2 = st.columns([2, 4])
-        sym_to_remove = del_c1.selectbox("Chọn mã cần xóa khỏi danh mục:", options=del_syms, key="del_holding_sel")
-        if del_c1.button("❌ Xóa mã đã chọn"):
-            st.session_state["personal_holdings"] = [
-                h for h in st.session_state["personal_holdings"] if h["Mã CK"] != sym_to_remove
-            ]
-            st.rerun()
+# --- TAB 2: DANH MỤC CÁ NHÂN ---
+with tab_portfolio:
+    st.subheader("💼 Quản Lý Danh Mục Đang Nắm Giữ & Cắt Lỗ Thực Tế")
 
-        csv_export = pd.DataFrame(st.session_state["personal_holdings"]).to_csv(index=False).encode("utf-8-sig")
-        act_c3.download_button(
-            "⬇️ Tải danh mục cá nhân (.CSV)",
-            data=csv_export,
-            file_name=f"danh_muc_ca_nhan_{datetime.now().strftime('%Y%m%d')}.csv",
-            mime="text/csv",
-            use_container_width=True,
+    with st.expander("➕ Thêm hoặc cập nhật mã đang nắm giữ", expanded=False):
+        with st.form("add_holding_form", clear_on_submit=True):
+            f1, f2, f3, f4 = st.columns(4)
+            in_sym = f1.text_input("Mã CK (VD: FPT, SSI, MBB):").upper().strip()
+            in_qty = f2.number_input("Số lượng CP:", min_value=0, step=100, value=1000)
+            in_cost = f3.number_input("Giá vốn (Nghìn đ):", min_value=0.0, step=0.1, value=25.0)
+            in_sl = f4.number_input("Cắt lỗ riêng (Nghìn đ, 0 = dùng ATR):", min_value=0.0, step=0.1, value=0.0)
+            submitted = st.form_submit_button("Lưu vào danh mục")
+            if submitted and in_sym and in_qty > 0:
+                updated = False
+                for h in st.session_state["personal_holdings"]:
+                    if h["Mã CK"] == in_sym:
+                        h["Số lượng CP"] = int(in_qty)
+                        h["Giá vốn (Nghìn)"] = float(in_cost)
+                        h["Cắt lỗ riêng (Nghìn)"] = float(in_sl)
+                        updated = True
+                        break
+                if not updated:
+                    st.session_state["personal_holdings"].append({
+                        "Mã CK": in_sym,
+                        "Số lượng CP": int(in_qty),
+                        "Giá vốn (Nghìn)": float(in_cost),
+                        "Cắt lỗ riêng (Nghìn)": float(in_sl),
+                    })
+                st.success(f"Đã lưu mã {in_sym}.")
+                st.rerun()
+
+    edited_holdings = st.data_editor(
+        pd.DataFrame(st.session_state["personal_holdings"]),
+        num_rows="dynamic",
+        use_container_width=True,
+        hide_index=True,
+        key="portfolio_editor",
+    )
+    if st.button("💾 Áp dụng thay đổi bảng danh mục"):
+        st.session_state["personal_holdings"] = edited_holdings.to_dict(orient="records")
+        st.rerun()
+
+    if df_port_preview.empty:
+        st.info("Danh mục hiện chưa có mã nào với số lượng > 0.")
+    else:
+        tot_val = float(df_port_preview["Giá trị hiện tại (đ)"].sum())
+        tot_pnl = float(df_port_preview["Lãi/Lỗ tạm tính (đ)"].sum())
+        tot_sl_loss = float(df_port_preview["Lỗ nếu chạm SL (đ)"].sum())
+        tot_sl_pct = (tot_sl_loss / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
+
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric(
+            "Giá trị danh mục",
+            format_vnd_compact(tot_val),
+            delta=f"{(tot_val / capital_vnd * 100):.1f}% vốn" if capital_vnd > 0 else None,
         )
+        p2.metric("Lãi/Lỗ tạm tính", format_vnd_compact(tot_pnl))
+        p3.metric("Tổng lỗ nếu chạm SL", format_vnd_compact(tot_sl_loss))
+        p4.metric("Rủi ro SL / Tổng vốn", f"{tot_sl_pct:.2f}%")
+
+        port_fmt = {
+            "Số lượng CP": "{:,.0f}",
+            "Giá vốn (Nghìn)": "{:,.2f}",
+            "Giá hiện tại (Nghìn)": "{:,.2f}",
+            "Giá trị hiện tại (đ)": "{:,.0f}",
+            "Lãi/Lỗ tạm tính (đ)": "{:+,.0f}",
+            "Lãi/Lỗ (%)": "{:+.2f}%",
+            "Tỷ trọng / Vốn (%)": "{:.1f}%",
+            "Cắt lỗ áp dụng (Nghìn)": "{:,.2f}",
+            "Lỗ nếu chạm SL (đ)": "{:,.0f}",
+            "Rủi ro / Tổng vốn (%)": "{:.2f}%",
+            "ROE FY (%)": "{:.2f}%",
+            "P/E": "{:.2f}",
+        }
+        render_styled_table(df_port_preview, port_fmt, height=340, pnl_cols=["Lãi/Lỗ tạm tính (đ)", "Lãi/Lỗ (%)"])
+
+# --- TAB 3: SOI CHI TIẾT MÃ ---
+sym_options = df_all["Mã CK"].tolist()
+default_sym_idx = sym_options.index("VCB") if "VCB" in sym_options else 0
 
 with tab_detail:
-    st.subheader("📈 Kiểm Tra Biến Động Lịch Sử & Tính Nhanh Rủi Ro Theo Số Lượng Cổ Phiếu")
-    if df_filtered.empty:
-        st.info("Không có mã nào trong bộ lọc hiện tại.")
+    st.subheader("📈 Soi Chi Tiết Mã & Biểu Đồ Giá Lịch Sử")
+    picked_sym = st.selectbox("Chọn mã cổ phiếu để soi:", options=sym_options, index=default_sym_idx)
+
+    row_info = df_all[df_all["Mã CK"] == picked_sym].iloc[0]
+    d1, d2, d3, d4 = st.columns(4)
+    d1.metric("Giá khớp", f"{row_info['Giá Khớp']:,.2f}k", delta=f"{row_info['% Ngày']:+.2f}%")
+    d2.metric("Vốn hóa", f"{row_info['Vốn hóa (Tỷ)']:,.1f} tỷ")
+    d3.metric(
+        "P/E / P/B",
+        f"{row_info['P/E'] if pd.notna(row_info['P/E']) else '—'} / {row_info['P/B'] if pd.notna(row_info['P/B']) else '—'}",
+    )
+    d4.metric(
+        "ROE FY / ATR",
+        f"{row_info['ROE FY (%)'] if pd.notna(row_info['ROE FY (%)']) else '—'}% / {row_info['ATR']:,.2f}k",
+    )
+
+    st.caption(f"**Doanh nghiệp:** {row_info['Doanh nghiệp']} | **Sàn:** {row_info['Sàn']} | **Nhóm ngành:** {row_info['Nhóm ngành']}")
+
+    lookback_days = st.slider("Số ngày lịch sử (OHLC):", min_value=30, max_value=365, value=120, step=15)
+    df_ohlc = fetch_stock_ohlc(picked_sym, days=lookback_days)
+    if df_ohlc.empty:
+        st.warning("Chưa lấy được chuỗi giá lịch sử cho mã này.")
     else:
-        ticker_options = df_filtered["Mã CK"].dropna().unique().tolist()
-        picked_sym = st.selectbox("Chọn mã cổ phiếu để soi lịch sử & mô phỏng lệnh:", options=ticker_options)
-        matched = df_filtered[df_filtered["Mã CK"] == picked_sym]
-        if matched.empty:
-            st.info("Không tìm thấy dữ liệu mã được chọn.")
-        else:
-            row_sel = matched.iloc[0]
+        chart_df = df_ohlc.set_index("time")[["close"]]
+        chart_df.columns = ["Giá đóng cửa (Nghìn đ)"]
+        st.line_chart(chart_df, height=340)
 
-            cur_price_k = max(0.01, float(safe_float(row_sel.get("Giá Khớp"), 0.01)))
-            raw_atr = safe_float(row_sel.get("ATR"), np.nan)
-            cur_atr_k = float(raw_atr) if (pd.notna(raw_atr) and raw_atr > 0) else (cur_price_k * 0.02)
-            sl_price_k = max(0.01, cur_price_k - atr_mult * cur_atr_k)
-            loss_per_share_vnd = max(0.0, (cur_price_k - sl_price_k) * 1000.0)
-            price_vnd_sel = cur_price_k * 1000.0
-
-            col_sim1, col_sim2, col_sim3 = st.columns(3)
-            custom_shares = col_sim1.number_input(
-                "Số lượng cổ phiếu dự kiến mua (CP):",
-                min_value=0,
-                max_value=10_000_000,
-                value=1000,
-                step=100,
-            )
-            custom_sl_k = col_sim2.number_input(
-                "Mức cắt lỗ tùy chỉnh (Nghìn đ):",
-                min_value=0.01,
-                max_value=max(1.0, cur_price_k * 2.0),
-                value=round(sl_price_k, 2),
-                step=0.1,
-            )
-            sim_loss_per_sh = max(0.0, (cur_price_k - custom_sl_k) * 1000.0)
-            sim_pos_vnd = custom_shares * price_vnd_sel
-            sim_loss_vnd = custom_shares * sim_loss_per_sh
-            sim_risk_of_cap = (sim_loss_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
-            sim_weight_of_cap = (sim_pos_vnd / capital_vnd * 100.0) if capital_vnd > 0 else 0.0
-
-            col_sim3.metric(
-                "Lỗ ước tính nếu chạm cắt lỗ",
-                format_vnd_compact(sim_loss_vnd),
-                delta=f"{sim_risk_of_cap:.2f}% vốn | Tỷ trọng: {sim_weight_of_cap:.1f}%",
-            )
-
-            st.caption(
-                f"Giá trị vị thế dự kiến: **{format_vnd_compact(sim_pos_vnd)}** | "
-                f"Lỗ/CP: **{sim_loss_per_sh:,.0f} đ** (ATR gợi ý cắt lỗ: **{sl_price_k:.2f}k**, lỗ/CP ATR: **{loss_per_share_vnd:,.0f} đ**)"
-            )
-
-            df_ohlc = fetch_stock_ohlc(picked_sym, days=120)
-            if not df_ohlc.empty:
-                plot_df = df_ohlc.set_index("time")[["close"]].copy()
-                plot_df["Cắt lỗ ATR tham chiếu"] = round(sl_price_k, 2)
-                st.line_chart(plot_df, height=300)
-            else:
-                st.info("Chưa lấy được chuỗi giá lịch sử cho mã này lúc này.")
-
+# --- TAB 4: TOÀN CẢNH NGÀNH ---
 with tab_overview:
-    st.subheader(f"Danh Mục Toàn Bộ {len(all_sectors)} Lĩnh Vực & {len(all_industries)} Nhóm Ngành Chứng Khoán VN")
-    summary_ind = (
-        df_all.groupby(["Lĩnh vực", "Nhóm ngành"], as_index=False)
+    st.subheader(f"🗂️ Tổng Hợp {len(all_industries)} Nhóm Ngành")
+    sec_summary = (
+        df_all.groupby(["Lĩnh vực", "Nhóm ngành"], dropna=False)
         .agg(
             Số_mã=("Mã CK", "count"),
-            Tổng_vốn_hóa_Tỷ=("Vốn hóa (Tỷ)", "sum"),
-            ROE_FY_trung_vị=("ROE FY (%)", "median"),
+            Vốn_hóa_tỷ=("Vốn hóa (Tỷ)", "sum"),
+            ROE_trung_vị=("ROE FY (%)", "median"),
             PE_trung_vị=("P/E", "median"),
-            Rủi_ro_TB_ước_tính=("ATR", lambda s: round(float(s.dropna().mean()), 2) if s.dropna().any() else np.nan),
-            Mã_tiêu_biểu=("Mã CK", lambda s: ", ".join(s.dropna().head(5))),
+            TB_ngày_pct=("% Ngày", "mean"),
         )
-        .sort_values(by="Tổng_vốn_hóa_Tỷ", ascending=False)
-        .reset_index(drop=True)
+        .reset_index()
+        .sort_values(by="Vốn_hóa_tỷ", ascending=False)
     )
-    render_styled_table(
-        summary_ind,
-        {
-            "Số_mã": "{:,.0f}",
-            "Tổng_vốn_hóa_Tỷ": "{:,.0f}",
-            "ROE_FY_trung_vị": "{:.2f}%",
-            "PE_trung_vị": "{:.2f}",
-            "Rủi_ro_TB_ước_tính": "{:.2f}",
-        },
-        height=540,
+    ov_fmt = {
+        "Số_mã": "{:,.0f}",
+        "Vốn_hóa_tỷ": "{:,.1f}",
+        "ROE_trung_vị": "{:.2f}%",
+        "PE_trung_vị": "{:.2f}",
+        "TB_ngày_pct": "{:+.2f}%",
+    }
+    render_styled_table(sec_summary, ov_fmt, height=440, pnl_cols=["TB_ngày_pct"])
+
+# --- TAB 5: CHATBOT GEMINI AI ---
+with tab_chat:
+    st.subheader(f"💬 Chatbot Phân Tích Thị Trường & Rủi Ro (`{GEMINI_MODEL}`)")
+
+    top_col1, top_col2, top_col3 = st.columns([2, 2, 1])
+    prompt_preset = None
+    if top_col1.button("📌 Tóm tắt top mã ngành đang chọn", use_container_width=True):
+        prompt_preset = (
+            f"Hãy tóm tắt 3 mã nổi bật nhất trong nhóm ngành '{selected_group}' dựa trên điểm BCTC, "
+            "mức cắt lỗ ATR và rủi ro nếu chạm SL theo số vốn hiện tại."
+        )
+    if top_col2.button("🛡️ Rà soát rủi ro danh mục nắm giữ", use_container_width=True):
+        prompt_preset = (
+            "Hãy rà soát danh mục đang nắm giữ hiện tại: mã nào có tỷ trọng hoặc mức lỗ chạm SL "
+            "vượt ngưỡng quản trị rủi ro thiết lập, và nên lưu ý điều gì?"
+        )
+    if top_col3.button("🗑️ Xóa chat", use_container_width=True):
+        st.session_state["chat_messages"] = [
+            {
+                "role": "assistant",
+                "content": "Đã xóa lịch sử hội thoại. Bạn cần phân tích thêm mã, ngành hay mức rủi ro nào?",
+            }
+        ]
+        st.rerun()
+
+    current_ctx = build_market_context_text(
+        selected_group=selected_group,
+        capital_vnd=capital_vnd,
+        max_risk_per_trade_pct=max_risk_per_trade_pct,
+        max_weight_pct=max_weight_pct,
+        atr_mult=atr_mult,
+        df_ranked=df_ranked,
+        df_port=df_port_preview,
+        picked_sym=sym_options[default_sym_idx] if sym_options else "",
     )
+
+    for m in st.session_state["chat_messages"]:
+        with st.chat_message(m["role"]):
+            st.markdown(m["content"])
+
+    user_q = st.chat_input("Nhập câu hỏi về cổ phiếu, BCTC, cắt lỗ ATR hoặc quản trị vốn...")
+    final_q = user_q or prompt_preset
+
+    if final_q:
+        st.session_state["chat_messages"].append({"role": "user", "content": final_q})
+        with st.chat_message("user"):
+            st.markdown(final_q)
+
+        with st.chat_message("assistant"):
+            with st.spinner("Đang phân tích dữ liệu với Gemini..."):
+                reply = ask_gemini_chatbot(
+                    user_message=final_q,
+                    chat_history=st.session_state["chat_messages"][:-1],
+                    context_text=current_ctx,
+                )
+            st.markdown(reply)
+
+        st.session_state["chat_messages"].append({"role": "assistant", "content": reply})
