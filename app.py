@@ -136,6 +136,137 @@ def get_supabase_client():
 
 
 # ==========================================
+# HẰNG SỐ & ĐỊNH DẠNG THỊ TRƯỜNG VN
+# ==========================================
+TV_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Content-Type": "application/json",
+    "Origin": "https://www.tradingview.com",
+    "Referer": "https://www.tradingview.com/",
+}
+
+SECTOR_VI_MAP = {
+    "Finance": "Tài chính (Ngân hàng, Chứng khoán, BĐS, Bảo hiểm)",
+    "Consumer Non-Durables": "Hàng tiêu dùng thiết yếu (Thực phẩm, Đồ uống)",
+    "Transportation": "Vận tải & Logistics (Hàng không, Cảng biển)",
+    "Utilities": "Tiện ích công cộng (Điện, Nước, Khí đốt)",
+    "Process Industries": "Công nghiệp chế biến (Hóa chất, Phân bón, Nông sản)",
+    "Non-Energy Minerals": "Khoáng sản & Vật liệu (Thép, Xi măng, Đá)",
+    "Retail Trade": "Bán lẻ",
+    "Consumer Services": "Dịch vụ tiêu dùng & Du lịch",
+    "Distribution Services": "Dịch vụ phân phối & Bán buôn",
+    "Energy Minerals": "Dầu khí & Năng lượng",
+    "Technology Services": "Dịch vụ Công nghệ & Phần mềm",
+    "Industrial Services": "Xây dựng & Dịch vụ công nghiệp",
+    "Consumer Durables": "Hàng tiêu dùng lâu bền",
+    "Producer Manufacturing": "Sản xuất chế tạo & Thiết bị điện",
+    "Electronic Technology": "Công nghệ điện tử",
+    "Health Technology": "Dược phẩm & Công nghệ y tế",
+    "Commercial Services": "Dịch vụ thương mại",
+    "Health Services": "Dịch vụ chăm sóc sức khỏe",
+    "Communications": "Viễn thông & Truyền thông",
+    "Miscellaneous": "Nhóm hỗn hợp",
+}
+
+INDUSTRY_VI_MAP = {
+    "Major Banks": "Ngân hàng quy mô lớn",
+    "Regional Banks": "Ngân hàng thương mại khu vực",
+    "Investment Banks/Brokers": "Chứng khoán & Ngân hàng đầu tư",
+    "Real Estate Development": "Phát triển Bất động sản",
+    "Steel": "Thép & Kim loại",
+    "Information Technology Services": "Dịch vụ Công nghệ thông tin",
+    "Engineering & Construction": "Xây dựng & Hạ tầng",
+    "Electric Utilities": "Điện lực",
+    "Food: Major Diversified": "Thực phẩm đa ngành",
+    "Food: Meat/Fish/Dairy": "Thủy sản, Thịt & Sữa",
+    "Agricultural Commodities/Milling": "Nông sản & Lương thực",
+    "Chemicals: Agricultural": "Phân bón & Hóa chất nông nghiệp",
+    "Pharmaceuticals: Major": "Dược phẩm",
+    "Marine Shipping": "Vận tải biển",
+    "Airlines": "Hàng không",
+    "Oil Refining/Marketing": "Lọc hóa dầu & Xăng dầu",
+    "Gas Distributors": "Phân phối Khí đốt",
+    "Specialty Stores": "Bán lẻ chuyên doanh",
+    "Life/Health Insurance": "Bảo hiểm nhân thọ & Sức khỏe",
+    "Multi-Line Insurance": "Bảo hiểm phi nhân thọ / Hỗn hợp",
+}
+
+
+def normalize_vn_price(val, default: float = 0.0) -> float:
+    if val is None or pd.isna(val):
+        return default
+    try:
+        p = float(val)
+    except Exception:
+        return default
+    if not np.isfinite(p):
+        return default
+    return p / 1000.0 if p > 500 else p
+
+
+def safe_float(val, default=np.nan) -> float:
+    try:
+        if val is None or pd.isna(val):
+            return default
+        f = float(val)
+        return f if np.isfinite(f) else default
+    except Exception:
+        return default
+
+
+def format_vnd_compact(amount: float) -> str:
+    if amount is None or pd.isna(amount) or not np.isfinite(float(amount)):
+        return "—"
+    val = float(amount)
+    abs_val = abs(val)
+    sign = "-" if val < 0 else ""
+    if abs_val >= 1_000_000_000:
+        return f"{sign}{abs_val / 1_000_000_000:,.2f} tỷ đ"
+    if abs_val >= 1_000_000:
+        return f"{sign}{abs_val / 1_000_000:,.2f} tr đ"
+    return f"{sign}{abs_val:,.0f} đ"
+
+
+def style_bot_action(val):
+    if "ƯU TIÊN MUA" in str(val):
+        return "color: #00C853; font-weight: bold;"
+    if "MUA THĂM DÒ" in str(val):
+        return "color: #38BDF8; font-weight: bold;"
+    if "TRÁNH" in str(val):
+        return "color: #FF3B30; font-weight: bold;"
+    return "color: #FACC15;"
+
+
+def style_pnl(val):
+    v = safe_float(val, np.nan)
+    if pd.isna(v):
+        return ""
+    if v > 0:
+        return "color: #00C853; font-weight: bold;"
+    if v < 0:
+        return "color: #FF3B30; font-weight: bold;"
+    return "color: #CBD5E1;"
+
+
+def render_styled_table(df_sub: pd.DataFrame, fmt_dict: dict, height: int = 320, pnl_cols: list = None):
+    if df_sub is None or df_sub.empty:
+        st.info("Không có dữ liệu phù hợp để hiển thị.")
+        return
+    clean_sub = df_sub.copy()
+    for col, fmt in fmt_dict.items():
+        if col in clean_sub.columns and ("{:" in fmt):
+            clean_sub[col] = pd.to_numeric(clean_sub[col], errors="coerce")
+    styler = clean_sub.style.format(fmt_dict, na_rep="—")
+    if "Khuyến nghị Bot" in clean_sub.columns:
+        styler = styler.map(style_bot_action, subset=["Khuyến nghị Bot"])
+    if pnl_cols:
+        valid_pnl_cols = [c for c in pnl_cols if c in clean_sub.columns]
+        if valid_pnl_cols:
+            styler = styler.map(style_pnl, subset=valid_pnl_cols)
+    st.dataframe(styler, use_container_width=True, height=height, hide_index=True)
+
+
+# ==========================================
 # LỚP ĐỌC / GHI DỮ LIỆU SUPABASE
 # ==========================================
 def sb_load_risk_settings(user_key: str = DEFAULT_USER_KEY) -> dict:
@@ -152,13 +283,7 @@ def sb_load_risk_settings(user_key: str = DEFAULT_USER_KEY) -> dict:
     if sb is None:
         return defaults
     try:
-        res = (
-            sb.table("risk_settings")
-            .select("*")
-            .eq("user_key", user_key)
-            .limit(1)
-            .execute()
-        )
+        res = sb.table("risk_settings").select("*").eq("user_key", user_key).limit(1).execute()
         if res.data:
             row = res.data[0]
             return {
@@ -314,11 +439,7 @@ def sb_append_chat_log(role: str, content: str, user_key: str = DEFAULT_USER_KEY
     if sb is None or role not in ("user", "assistant") or not content:
         return
     try:
-        sb.table("chat_logs").insert({
-            "user_key": user_key,
-            "role": role,
-            "content": content,
-        }).execute()
+        sb.table("chat_logs").insert({"user_key": user_key, "role": role, "content": content}).execute()
     except Exception:
         pass
 
@@ -331,137 +452,6 @@ def sb_clear_chat_logs(user_key: str = DEFAULT_USER_KEY) -> None:
         sb.table("chat_logs").delete().eq("user_key", user_key).execute()
     except Exception:
         pass
-
-
-# ==========================================
-# HẰNG SỐ & ĐỊNH DẠNG THỊ TRƯỜNG VN
-# ==========================================
-TV_HEADERS = {
-    "User-Agent": "Mozilla/5.0",
-    "Content-Type": "application/json",
-    "Origin": "https://www.tradingview.com",
-    "Referer": "https://www.tradingview.com/",
-}
-
-SECTOR_VI_MAP = {
-    "Finance": "Tài chính (Ngân hàng, Chứng khoán, BĐS, Bảo hiểm)",
-    "Consumer Non-Durables": "Hàng tiêu dùng thiết yếu (Thực phẩm, Đồ uống)",
-    "Transportation": "Vận tải & Logistics (Hàng không, Cảng biển)",
-    "Utilities": "Tiện ích công cộng (Điện, Nước, Khí đốt)",
-    "Process Industries": "Công nghiệp chế biến (Hóa chất, Phân bón, Nông sản)",
-    "Non-Energy Minerals": "Khoáng sản & Vật liệu (Thép, Xi măng, Đá)",
-    "Retail Trade": "Bán lẻ",
-    "Consumer Services": "Dịch vụ tiêu dùng & Du lịch",
-    "Distribution Services": "Dịch vụ phân phối & Bán buôn",
-    "Energy Minerals": "Dầu khí & Năng lượng",
-    "Technology Services": "Dịch vụ Công nghệ & Phần mềm",
-    "Industrial Services": "Xây dựng & Dịch vụ công nghiệp",
-    "Consumer Durables": "Hàng tiêu dùng lâu bền",
-    "Producer Manufacturing": "Sản xuất chế tạo & Thiết bị điện",
-    "Electronic Technology": "Công nghệ điện tử",
-    "Health Technology": "Dược phẩm & Công nghệ y tế",
-    "Commercial Services": "Dịch vụ thương mại",
-    "Health Services": "Dịch vụ chăm sóc sức khỏe",
-    "Communications": "Viễn thông & Truyền thông",
-    "Miscellaneous": "Nhóm hỗn hợp",
-}
-
-INDUSTRY_VI_MAP = {
-    "Major Banks": "Ngân hàng quy mô lớn",
-    "Regional Banks": "Ngân hàng thương mại khu vực",
-    "Investment Banks/Brokers": "Chứng khoán & Ngân hàng đầu tư",
-    "Real Estate Development": "Phát triển Bất động sản",
-    "Steel": "Thép & Kim loại",
-    "Information Technology Services": "Dịch vụ Công nghệ thông tin",
-    "Engineering & Construction": "Xây dựng & Hạ tầng",
-    "Electric Utilities": "Điện lực",
-    "Food: Major Diversified": "Thực phẩm đa ngành",
-    "Food: Meat/Fish/Dairy": "Thủy sản, Thịt & Sữa",
-    "Agricultural Commodities/Milling": "Nông sản & Lương thực",
-    "Chemicals: Agricultural": "Phân bón & Hóa chất nông nghiệp",
-    "Pharmaceuticals: Major": "Dược phẩm",
-    "Marine Shipping": "Vận tải biển",
-    "Airlines": "Hàng không",
-    "Oil Refining/Marketing": "Lọc hóa dầu & Xăng dầu",
-    "Gas Distributors": "Phân phối Khí đốt",
-    "Specialty Stores": "Bán lẻ chuyên doanh",
-    "Life/Health Insurance": "Bảo hiểm nhân thọ & Sức khỏe",
-    "Multi-Line Insurance": "Bảo hiểm phi nhân thọ / Hỗn hợp",
-}
-
-
-def normalize_vn_price(val, default: float = 0.0) -> float:
-    if val is None or pd.isna(val):
-        return default
-    try:
-        p = float(val)
-    except Exception:
-        return default
-    if not np.isfinite(p):
-        return default
-    return p / 1000.0 if p > 500 else p
-
-
-def safe_float(val, default=np.nan) -> float:
-    try:
-        if val is None or pd.isna(val):
-            return default
-        f = float(val)
-        return f if np.isfinite(f) else default
-    except Exception:
-        return default
-
-
-def format_vnd_compact(amount: float) -> str:
-    if amount is None or pd.isna(amount) or not np.isfinite(float(amount)):
-        return "—"
-    val = float(amount)
-    abs_val = abs(val)
-    sign = "-" if val < 0 else ""
-    if abs_val >= 1_000_000_000:
-        return f"{sign}{abs_val / 1_000_000_000:,.2f} tỷ đ"
-    if abs_val >= 1_000_000:
-        return f"{sign}{abs_val / 1_000_000:,.2f} tr đ"
-    return f"{sign}{abs_val:,.0f} đ"
-
-
-def style_bot_action(val):
-    if "ƯU TIÊN MUA" in str(val):
-        return "color: #00C853; font-weight: bold;"
-    if "MUA THĂM DÒ" in str(val):
-        return "color: #38BDF8; font-weight: bold;"
-    if "TRÁNH" in str(val):
-        return "color: #FF3B30; font-weight: bold;"
-    return "color: #FACC15;"
-
-
-def style_pnl(val):
-    v = safe_float(val, np.nan)
-    if pd.isna(v):
-        return ""
-    if v > 0:
-        return "color: #00C853; font-weight: bold;"
-    if v < 0:
-        return "color: #FF3B30; font-weight: bold;"
-    return "color: #CBD5E1;"
-
-
-def render_styled_table(df_sub: pd.DataFrame, fmt_dict: dict, height: int = 320, pnl_cols: list = None):
-    if df_sub is None or df_sub.empty:
-        st.info("Không có dữ liệu phù hợp để hiển thị.")
-        return
-    clean_sub = df_sub.copy()
-    for col, fmt in fmt_dict.items():
-        if col in clean_sub.columns and ("{:" in fmt):
-            clean_sub[col] = pd.to_numeric(clean_sub[col], errors="coerce")
-    styler = clean_sub.style.format(fmt_dict, na_rep="—")
-    if "Khuyến nghị Bot" in clean_sub.columns:
-        styler = styler.map(style_bot_action, subset=["Khuyến nghị Bot"])
-    if pnl_cols:
-        valid_pnl_cols = [c for c in pnl_cols if c in clean_sub.columns]
-        if valid_pnl_cols:
-            styler = styler.map(style_pnl, subset=valid_pnl_cols)
-    st.dataframe(styler, use_container_width=True, height=height, hide_index=True)
 
 
 # ==========================================
@@ -479,21 +469,19 @@ def build_market_context_text(
 ) -> str:
     sector_csv = ""
     if df_ranked is not None and not df_ranked.empty:
-        cols = [
-            "Hạng",
-            "Mã CK",
-            "Giá Khớp",
-            "% Ngày",
-            "Điểm BCTC",
-            "Xác suất tăng (%)",
-            "Rủi ro (%)",
-            "Khuyến nghị Bot",
-            "SL CP ước tính",
-            "Vốn phân bổ (đ)",
-            "Cắt lỗ (Nghìn)",
-            "Lỗ nếu chạm SL (đ)",
-            "ROE FY (%)",
-            "P/E",
-            "P/B",
+        sec_cols = [
+            "Hạng", "Mã CK", "Giá Khớp", "% Ngày", "Điểm BCTC", "Xác suất tăng (%)",
+            "Rủi ro (%)", "Khuyến nghị Bot", "SL CP ước tính", "Vốn phân bổ (đ)",
+            "Cắt lỗ (Nghìn)", "Lỗ nếu chạm SL (đ)", "ROE FY (%)", "P/E", "P/B",
         ]
-        avail_cols = [c for c in
+        avail_sec = [c for c in sec_cols if c in df_ranked.columns]
+        sector_csv = df_ranked[avail_sec].head(8).to_csv(index=False)
+
+    port_csv = ""
+    if df_port is not None and not df_port.empty:
+        port_cols = [
+            "Mã CK", "Số lượng CP", "Giá vốn (Nghìn)", "Giá hiện tại (Nghìn)",
+            "Lãi/Lỗ (%)", "Tỷ trọng / Vốn (%)", "Cắt lỗ áp dụng (Nghìn)",
+            "Lỗ nếu chạm SL (đ)", "Trạng thái quản trị",
+        ]
+        avail_port = [c for c in port_cols if c in df_port.columns]
