@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+from supabase import Client, create_client
 
 try:
     from streamlit.errors import StreamlitSecretNotFoundError
@@ -82,9 +83,10 @@ st.markdown(
 )
 
 # ==========================================
-# CẤU HÌNH GEMINI AI & CHATS
+# CẤU HÌNH SECRETS, GEMINI AI & SUPABASE
 # ==========================================
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_USER_KEY = "default_user"
 
 
 def get_secret(name: str, default: str = "") -> str:
@@ -117,112 +119,218 @@ def get_ai_client():
     return _cached_genai_client(api_key)
 
 
-def build_market_context_text(
-    selected_group: str,
-    capital_vnd: float,
-    max_risk_per_trade_pct: float,
-    max_weight_pct: float,
-    atr_mult: float,
-    df_ranked: pd.DataFrame,
-    df_port: pd.DataFrame,
-    picked_sym: str,
-) -> str:
-    """Tổng hợp ngữ cảnh hiện tại của app để Chatbot trả lời bám sát dữ liệu."""
-    sector_csv = ""
-    if df_ranked is not None and not df_ranked.empty:
-        cols = [
-            "Hạng",
-            "Mã CK",
-            "Giá Khớp",
-            "% Ngày",
-            "Điểm BCTC",
-            "Xác suất tăng (%)",
-            "Rủi ro (%)",
-            "Khuyến nghị Bot",
-            "SL CP ước tính",
-            "Vốn phân bổ (đ)",
-            "Cắt lỗ (Nghìn)",
-            "Lỗ nếu chạm SL (đ)",
-            "ROE FY (%)",
-            "P/E",
-            "P/B",
-        ]
-        avail_cols = [c for c in cols if c in df_ranked.columns]
-        sector_csv = df_ranked[avail_cols].head(8).to_csv(index=False)
-
-    port_csv = ""
-    if df_port is not None and not df_port.empty:
-        p_cols = [
-            "Mã CK",
-            "Số lượng CP",
-            "Giá vốn (Nghìn)",
-            "Giá hiện tại (Nghìn)",
-            "Lãi/Lỗ (%)",
-            "Tỷ trọng / Vốn (%)",
-            "Cắt lỗ áp dụng (Nghìn)",
-            "Lỗ nếu chạm SL (đ)",
-            "Trạng thái quản trị",
-        ]
-        avail_p = [c for c in p_cols if c in df_port.columns]
-        port_csv = df_port[avail_p].to_csv(index=False)
-
-    return (
-        f"Thời điểm: {datetime.now().strftime('%H:%M %d/%m/%Y')}\n"
-        f"Tổng vốn giao dịch: {format_vnd_compact(capital_vnd)}\n"
-        f"Rủi ro tối đa mỗi lệnh: {max_risk_per_trade_pct:.1f}% vốn | "
-        f"Trần tỷ trọng 1 mã: {max_weight_pct:.1f}% vốn | Hệ số cắt lỗ: {atr_mult:.2f}x ATR\n"
-        f"Nhóm ngành đang chọn: {selected_group} | Mã đang soi chi tiết: {picked_sym}\n\n"
-        f"TOP MÃ TRONG NHÓM NGÀNH:\n{sector_csv or 'Chưa có dữ liệu'}\n\n"
-        f"DANH MỤC ĐANG NẮM GIỮ:\n{port_csv or 'Chưa có dữ liệu'}"
-    )
+@st.cache_resource(show_spinner=False)
+def _cached_supabase_client(url: str, key: str) -> Client:
+    return create_client(url, key)
 
 
-def ask_gemini_chatbot(user_message: str, chat_history: list, context_text: str) -> str:
-    """Gửi tin nhắn kèm lịch sử hội thoại và ngữ cảnh thị trường tới Gemini."""
-    client = get_ai_client()
-    if client is None:
-        return (
-            "⚠️ Chưa tìm thấy `GOOGLE_API_KEY` (hoặc `GEMINI_API_KEY`). "
-            "Hãy thêm key vào `.streamlit/secrets.toml` hoặc biến môi trường rồi thử lại."
-        )
-
-    system_prompt = (
-        "Bạn là trợ lý phân tích cổ phiếu Việt Nam và quản trị rủi ro danh mục cho ứng dụng VN Sector AI Bot. "
-        "Hãy trả lời ngắn gọn, rõ ràng, thực tế bằng tiếng Việt. "
-        "Dựa vào dữ liệu ngữ cảnh được cung cấp để giải thích luận điểm BCTC, rủi ro cắt lỗ, "
-        "tỷ trọng vốn và gợi ý kịch bản kiểm soát rủi ro. Luôn nhấn mạnh thông tin chỉ mang tính "
-        "tham khảo hỗ trợ quyết định, không phải tư vấn đầu tư tài chính bắt buộc."
-    )
-
-    contents = []
-    # Giới hạn 10 lượt gần nhất để giữ độ trễ thấp và tiết kiệm token
-    for msg in chat_history[-10:]:
-        role = msg.get("role")
-        text = str(msg.get("content", "")).strip()
-        if not text:
-            continue
-        if role == "user":
-            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=text)]))
-        elif role == "assistant":
-            contents.append(types.Content(role="model", parts=[types.Part.from_text(text=text)]))
-
-    prompt_with_ctx = (
-        f"[NGỮ CẢNH DỮ LIỆU HIỆN TẠI]\n{context_text}\n\n"
-        f"[CÂU HỎI CỦA NGƯỜI DÙNG]\n{user_message}"
-    )
-    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt_with_ctx)]))
-
+def get_supabase_client():
+    url = get_secret("SUPABASE_URL")
+    key = get_secret("SUPABASE_KEY")
+    if not url or not key:
+        return None
     try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-            ),
+        return _cached_supabase_client(url, key)
+    except Exception:
+        return None
+
+
+# ==========================================
+# LỚP ĐỌC / GHI DỮ LIỆU SUPABASE
+# ==========================================
+def sb_load_risk_settings(user_key: str = DEFAULT_USER_KEY) -> dict:
+    defaults = {
+        "capital_input": 100.0,
+        "capital_unit": "Triệu VNĐ",
+        "capital_vnd": 100_000_000.0,
+        "max_risk_per_trade_pct": 2.0,
+        "max_weight_pct": 20.0,
+        "atr_mult": 1.5,
+        "max_allowed_risk_pct": 65.0,
+    }
+    sb = get_supabase_client()
+    if sb is None:
+        return defaults
+    try:
+        res = (
+            sb.table("risk_settings")
+            .select("*")
+            .eq("user_key", user_key)
+            .limit(1)
+            .execute()
         )
-        return (response.text or "").strip() or "Mô hình không trả về nội dung văn bản."
+        if res.data:
+            row = res.data[0]
+            return {
+                "capital_input": float(row.get("capital_input", 100.0)),
+                "capital_unit": str(row.get("capital_unit", "Triệu VNĐ")),
+                "capital_vnd": float(row.get("capital_vnd", 100_000_000.0)),
+                "max_risk_per_trade_pct": float(row.get("max_risk_per_trade_pct", 2.0)),
+                "max_weight_pct": float(row.get("max_weight_pct", 20.0)),
+                "atr_mult": float(row.get("atr_mult", 1.5)),
+                "max_allowed_risk_pct": float(row.get("max_allowed_risk_pct", 65.0)),
+            }
     except Exception as e:
-        return f"❌ Lỗi gọi Gemini API (`{GEMINI_MODEL}`): {e}"
+        st.sidebar.warning(f"Không tải được risk_settings từ Supabase: {e}")
+    return defaults
+
+
+def sb_save_risk_settings(settings: dict, user_key: str = DEFAULT_USER_KEY) -> bool:
+    sb = get_supabase_client()
+    if sb is None:
+        return False
+    try:
+        payload = {
+            "user_key": user_key,
+            "capital_input": float(settings["capital_input"]),
+            "capital_unit": str(settings["capital_unit"]),
+            "capital_vnd": float(settings["capital_vnd"]),
+            "max_risk_per_trade_pct": float(settings["max_risk_per_trade_pct"]),
+            "max_weight_pct": float(settings["max_weight_pct"]),
+            "atr_mult": float(settings["atr_mult"]),
+            "max_allowed_risk_pct": float(settings["max_allowed_risk_pct"]),
+        }
+        sb.table("risk_settings").upsert(payload, on_conflict="user_key").execute()
+        return True
+    except Exception as e:
+        st.sidebar.error(f"Lỗi lưu risk_settings lên Supabase: {e}")
+        return False
+
+
+def sb_load_holdings(user_key: str = DEFAULT_USER_KEY) -> list:
+    fallback = [
+        {"Mã CK": "VCB", "Số lượng CP": 1000, "Giá vốn (Nghìn)": 90.0, "Cắt lỗ riêng (Nghìn)": 0.0},
+        {"Mã CK": "HPG", "Số lượng CP": 2000, "Giá vốn (Nghìn)": 26.5, "Cắt lỗ riêng (Nghìn)": 0.0},
+    ]
+    sb = get_supabase_client()
+    if sb is None:
+        return fallback
+    try:
+        res = (
+            sb.table("portfolio_holdings")
+            .select("symbol, quantity, cost_price_k, custom_stop_loss_k")
+            .eq("user_key", user_key)
+            .order("created_at")
+            .execute()
+        )
+        if res.data is not None:
+            if len(res.data) == 0:
+                return []
+            return [
+                {
+                    "Mã CK": str(r.get("symbol", "")).upper().strip(),
+                    "Số lượng CP": int(safe_float(r.get("quantity"), 0)),
+                    "Giá vốn (Nghìn)": float(safe_float(r.get("cost_price_k"), 0.0)),
+                    "Cắt lỗ riêng (Nghìn)": float(safe_float(r.get("custom_stop_loss_k"), 0.0)),
+                }
+                for r in res.data
+                if str(r.get("symbol", "")).strip()
+            ]
+    except Exception as e:
+        st.warning(f"Không tải được portfolio_holdings từ Supabase: {e}")
+    return fallback
+
+
+def sb_upsert_holding(item: dict, user_key: str = DEFAULT_USER_KEY) -> bool:
+    sb = get_supabase_client()
+    if sb is None:
+        return False
+    try:
+        sym = str(item.get("Mã CK", "")).upper().strip()
+        if not sym:
+            return False
+        payload = {
+            "user_key": user_key,
+            "symbol": sym,
+            "quantity": max(0, int(safe_float(item.get("Số lượng CP"), 0))),
+            "cost_price_k": max(0.0, float(safe_float(item.get("Giá vốn (Nghìn)"), 0.0))),
+            "custom_stop_loss_k": max(0.0, float(safe_float(item.get("Cắt lỗ riêng (Nghìn)"), 0.0))),
+        }
+        sb.table("portfolio_holdings").upsert(payload, on_conflict="user_key,symbol").execute()
+        return True
+    except Exception as e:
+        st.error(f"Lỗi lưu mã lên Supabase: {e}")
+        return False
+
+
+def sb_sync_all_holdings(holdings_list: list, user_key: str = DEFAULT_USER_KEY) -> bool:
+    """Đồng bộ toàn bộ bảng danh mục sau khi chỉnh sửa trên st.data_editor."""
+    sb = get_supabase_client()
+    if sb is None:
+        return False
+    try:
+        clean_rows = []
+        seen = set()
+        for item in holdings_list:
+            sym = str(item.get("Mã CK", "")).upper().strip()
+            qty = max(0, int(safe_float(item.get("Số lượng CP"), 0)))
+            if not sym or qty <= 0 or sym in seen:
+                continue
+            seen.add(sym)
+            clean_rows.append({
+                "user_key": user_key,
+                "symbol": sym,
+                "quantity": qty,
+                "cost_price_k": max(0.0, float(safe_float(item.get("Giá vốn (Nghìn)"), 0.0))),
+                "custom_stop_loss_k": max(0.0, float(safe_float(item.get("Cắt lỗ riêng (Nghìn)"), 0.0))),
+            })
+
+        sb.table("portfolio_holdings").delete().eq("user_key", user_key).execute()
+        if clean_rows:
+            sb.table("portfolio_holdings").insert(clean_rows).execute()
+        return True
+    except Exception as e:
+        st.error(f"Lỗi đồng bộ danh mục lên Supabase: {e}")
+        return False
+
+
+def sb_load_chat_logs(user_key: str = DEFAULT_USER_KEY, limit: int = 30) -> list:
+    sb = get_supabase_client()
+    if sb is None:
+        return []
+    try:
+        res = (
+            sb.table("chat_logs")
+            .select("role, content")
+            .eq("user_key", user_key)
+            .order("created_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        if res.data:
+            rows = list(reversed(res.data))
+            return [
+                {"role": r["role"], "content": r["content"]}
+                for r in rows
+                if r.get("role") in ("user", "assistant") and r.get("content")
+            ]
+    except Exception:
+        pass
+    return []
+
+
+def sb_append_chat_log(role: str, content: str, user_key: str = DEFAULT_USER_KEY) -> None:
+    sb = get_supabase_client()
+    if sb is None or role not in ("user", "assistant") or not content:
+        return
+    try:
+        sb.table("chat_logs").insert({
+            "user_key": user_key,
+            "role": role,
+            "content": content,
+        }).execute()
+    except Exception:
+        pass
+
+
+def sb_clear_chat_logs(user_key: str = DEFAULT_USER_KEY) -> None:
+    sb = get_supabase_client()
+    if sb is None:
+        return
+    try:
+        sb.table("chat_logs").delete().eq("user_key", user_key).execute()
+    except Exception:
+        pass
 
 
 # ==========================================
@@ -354,6 +462,114 @@ def render_styled_table(df_sub: pd.DataFrame, fmt_dict: dict, height: int = 320,
         if valid_pnl_cols:
             styler = styler.map(style_pnl, subset=valid_pnl_cols)
     st.dataframe(styler, use_container_width=True, height=height, hide_index=True)
+
+
+# ==========================================
+# GEMINI CHATBOT HELPER
+# ==========================================
+def build_market_context_text(
+    selected_group: str,
+    capital_vnd: float,
+    max_risk_per_trade_pct: float,
+    max_weight_pct: float,
+    atr_mult: float,
+    df_ranked: pd.DataFrame,
+    df_port: pd.DataFrame,
+    picked_sym: str,
+) -> str:
+    sector_csv = ""
+    if df_ranked is not None and not df_ranked.empty:
+        cols = [
+            "Hạng",
+            "Mã CK",
+            "Giá Khớp",
+            "% Ngày",
+            "Điểm BCTC",
+            "Xác suất tăng (%)",
+            "Rủi ro (%)",
+            "Khuyến nghị Bot",
+            "SL CP ước tính",
+            "Vốn phân bổ (đ)",
+            "Cắt lỗ (Nghìn)",
+            "Lỗ nếu chạm SL (đ)",
+            "ROE FY (%)",
+            "P/E",
+            "P/B",
+        ]
+        avail_cols = [c for c in cols if c in df_ranked.columns]
+        sector_csv = df_ranked[avail_cols].head(8).to_csv(index=False)
+
+    port_csv = ""
+    if df_port is not None and not df_port.empty:
+        p_cols = [
+            "Mã CK",
+            "Số lượng CP",
+            "Giá vốn (Nghìn)",
+            "Giá hiện tại (Nghìn)",
+            "Lãi/Lỗ (%)",
+            "Tỷ trọng / Vốn (%)",
+            "Cắt lỗ áp dụng (Nghìn)",
+            "Lỗ nếu chạm SL (đ)",
+            "Trạng thái quản trị",
+        ]
+        avail_p = [c for c in p_cols if c in df_port.columns]
+        port_csv = df_port[avail_p].to_csv(index=False)
+
+    return (
+        f"Thời điểm: {datetime.now().strftime('%H:%M %d/%m/%Y')}\n"
+        f"Tổng vốn giao dịch: {format_vnd_compact(capital_vnd)}\n"
+        f"Rủi ro tối đa mỗi lệnh: {max_risk_per_trade_pct:.1f}% vốn | "
+        f"Trần tỷ trọng 1 mã: {max_weight_pct:.1f}% vốn | Hệ số cắt lỗ: {atr_mult:.2f}x ATR\n"
+        f"Nhóm ngành đang chọn: {selected_group} | Mã đang soi chi tiết: {picked_sym}\n\n"
+        f"TOP MÃ TRONG NHÓM NGÀNH:\n{sector_csv or 'Chưa có dữ liệu'}\n\n"
+        f"DANH MỤC ĐANG NẮM GIỮ:\n{port_csv or 'Chưa có dữ liệu'}"
+    )
+
+
+def ask_gemini_chatbot(user_message: str, chat_history: list, context_text: str) -> str:
+    client = get_ai_client()
+    if client is None:
+        return (
+            "⚠️ Chưa tìm thấy `GOOGLE_API_KEY` (hoặc `GEMINI_API_KEY`). "
+            "Hãy thêm key vào `.streamlit/secrets.toml` hoặc biến môi trường rồi thử lại."
+        )
+
+    system_prompt = (
+        "Bạn là trợ lý phân tích cổ phiếu Việt Nam và quản trị rủi ro danh mục cho ứng dụng VN Sector AI Bot. "
+        "Hãy trả lời ngắn gọn, rõ ràng, thực tế bằng tiếng Việt. "
+        "Dựa vào dữ liệu ngữ cảnh được cung cấp để giải thích luận điểm BCTC, rủi ro cắt lỗ, "
+        "tỷ trọng vốn và gợi ý kịch bản kiểm soát rủi ro. Luôn nhấn mạnh thông tin chỉ mang tính "
+        "tham khảo hỗ trợ quyết định, không phải tư vấn đầu tư tài chính bắt buộc."
+    )
+
+    contents = []
+    for msg in chat_history[-10:]:
+        role = msg.get("role")
+        text = str(msg.get("content", "")).strip()
+        if not text:
+            continue
+        if role == "user":
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=text)]))
+        elif role == "assistant":
+            contents.append(types.Content(role="model", parts=[types.Part.from_text(text=text)]))
+
+    prompt_with_ctx = (
+        f"[NGỮ CẢNH DỮ LIỆU HIỆN TẠI]\n{context_text}\n\n"
+        f"[CÂU HỎI CỦA NGƯỜI DÙNG]\n{user_message}"
+    )
+    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt_with_ctx)]))
+
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+            ),
+        )
+        return (response.text or "").strip() or "Mô hình không trả về nội dung văn bản."
+    except Exception as e:
+        return f"❌ Lỗi gọi Gemini API (`{GEMINI_MODEL}`): {e}"
 
 
 # ==========================================
@@ -705,22 +921,28 @@ def score_sector_peers(
 # 3. LỚP QUẢN LÝ DANH MỤC CÁ NHÂN ĐANG NẮM GIỮ
 # ==========================================
 def init_session_state():
+    if "risk_settings_loaded" not in st.session_state:
+        st.session_state["risk_settings"] = sb_load_risk_settings()
+        st.session_state["risk_settings_loaded"] = True
+
     if "personal_holdings" not in st.session_state:
-        st.session_state["personal_holdings"] = [
-            {"Mã CK": "VCB", "Số lượng CP": 1000, "Giá vốn (Nghìn)": 90.0, "Cắt lỗ riêng (Nghìn)": 0.0},
-            {"Mã CK": "HPG", "Số lượng CP": 2000, "Giá vốn (Nghìn)": 26.5, "Cắt lỗ riêng (Nghìn)": 0.0},
-        ]
+        st.session_state["personal_holdings"] = sb_load_holdings()
+
     if "chat_messages" not in st.session_state:
-        st.session_state["chat_messages"] = [
-            {
-                "role": "assistant",
-                "content": (
-                    f"Xin chào! Tôi là Trợ lý AI (**`{GEMINI_MODEL}`**). "
-                    "Bạn có thể hỏi về top cổ phiếu trong ngành đang lọc, mức cắt lỗ theo ATR, "
-                    "hoặc kiểm tra mức độ tập trung vốn và rủi ro trong danh mục cá nhân."
-                ),
-            }
-        ]
+        loaded_logs = sb_load_chat_logs(limit=30)
+        if loaded_logs:
+            st.session_state["chat_messages"] = loaded_logs
+        else:
+            st.session_state["chat_messages"] = [
+                {
+                    "role": "assistant",
+                    "content": (
+                        f"Xin chào! Tôi là Trợ lý AI (**`{GEMINI_MODEL}`**). "
+                        "Bạn có thể hỏi về top cổ phiếu trong ngành đang lọc, mức cắt lỗ theo ATR, "
+                        "hoặc kiểm tra mức độ tập trung vốn và rủi ro trong danh mục cá nhân."
+                    ),
+                }
+            ]
 
 
 def build_portfolio_risk_df(
@@ -825,33 +1047,51 @@ if df_all.empty:
         st.rerun()
     st.stop()
 
+rs = st.session_state["risk_settings"]
+
 with st.sidebar:
     st.title("🏦 Trợ Lý Market VN")
     st.caption(f"Cập nhật: {datetime.now().strftime('%H:%M:%S - %d/%m/%Y')}")
+
+    if get_supabase_client() is not None:
+        st.caption("🗄️ Supabase: **Đã kết nối**")
+    else:
+        st.caption("⚠️ Supabase: **Chưa cấu hình URL/KEY**")
+
     if get_ai_client() is not None:
         st.caption(f"🤖 Gemini sẵn sàng: `{GEMINI_MODEL}`")
     else:
         st.caption("⚠️ Chưa có `GOOGLE_API_KEY` (Chatbot ở chế độ nhắc cấu hình)")
 
-    if st.button("🔄 Cập nhật BCTC & Giá ngành", use_container_width=True):
+    col_btn1, col_btn2 = st.columns(2)
+    if col_btn1.button("🔄 Giá mới", use_container_width=True):
         st.cache_data.clear()
+        st.rerun()
+    if col_btn2.button("☁️ Tải lại DB", use_container_width=True):
+        st.session_state["risk_settings"] = sb_load_risk_settings()
+        st.session_state["personal_holdings"] = sb_load_holdings()
+        loaded_logs = sb_load_chat_logs(limit=30)
+        if loaded_logs:
+            st.session_state["chat_messages"] = loaded_logs
         st.rerun()
 
     st.divider()
     st.subheader("💰 Nhập Vốn & Cân Đo Rủi Ro")
+    unit_options = ["Triệu VNĐ", "VNĐ", "Tỷ VNĐ"]
+    saved_unit_idx = unit_options.index(rs["capital_unit"]) if rs["capital_unit"] in unit_options else 0
     capital_unit = st.radio(
         "Đơn vị nhập vốn:",
-        options=["Triệu VNĐ", "VNĐ", "Tỷ VNĐ"],
+        options=unit_options,
+        index=saved_unit_idx,
         horizontal=True,
     )
     unit_mult = {"VNĐ": 1.0, "Triệu VNĐ": 1_000_000.0, "Tỷ VNĐ": 1_000_000_000.0}[capital_unit]
-    default_cap_display = 100.0 if capital_unit == "Triệu VNĐ" else (100_000_000.0 if capital_unit == "VNĐ" else 0.1)
 
     capital_input = st.number_input(
         f"Tổng vốn giao dịch ({capital_unit}):",
         min_value=0.0,
         max_value=1_000_000_000_000.0,
-        value=float(default_cap_display),
+        value=float(rs["capital_input"]),
         step=10.0 if capital_unit == "Triệu VNĐ" else (1_000_000.0 if capital_unit == "VNĐ" else 0.05),
     )
     capital_vnd = float(capital_input) * unit_mult
@@ -861,30 +1101,46 @@ with st.sidebar:
         "Rủi ro tối đa mỗi lệnh (% vốn):",
         min_value=0.5,
         max_value=10.0,
-        value=2.0,
+        value=float(rs["max_risk_per_trade_pct"]),
         step=0.5,
     )
     max_weight_pct = st.slider(
         "Trần tỷ trọng tối đa 1 mã (% vốn):",
         min_value=5.0,
         max_value=50.0,
-        value=20.0,
+        value=float(rs["max_weight_pct"]),
         step=5.0,
     )
     atr_mult = st.slider(
         "Hệ số cắt lỗ theo ATR (× ATR):",
         min_value=0.5,
         max_value=4.0,
-        value=1.5,
+        value=float(rs["atr_mult"]),
         step=0.25,
     )
     max_allowed_risk_pct = st.slider(
         "Ngưỡng loại mã rủi ro cao (%):",
         min_value=35.0,
         max_value=85.0,
-        value=65.0,
+        value=float(rs["max_allowed_risk_pct"]),
         step=5.0,
     )
+
+    if st.button("💾 Lưu cấu hình vốn lên Supabase", use_container_width=True):
+        new_settings = {
+            "capital_input": capital_input,
+            "capital_unit": capital_unit,
+            "capital_vnd": capital_vnd,
+            "max_risk_per_trade_pct": max_risk_per_trade_pct,
+            "max_weight_pct": max_weight_pct,
+            "atr_mult": atr_mult,
+            "max_allowed_risk_pct": max_allowed_risk_pct,
+        }
+        st.session_state["risk_settings"] = new_settings
+        if sb_save_risk_settings(new_settings):
+            st.success("Đã lưu cấu hình vốn lên Supabase!")
+        else:
+            st.info("Đã cập nhật cục bộ (chưa kết nối Supabase).")
 
     st.divider()
     st.subheader("🏭 Bộ Lọc Nhóm Ngành")
@@ -1095,33 +1351,38 @@ with tab_portfolio:
             in_sl = f4.number_input("Cắt lỗ riêng (Nghìn đ, 0 = dùng ATR):", min_value=0.0, step=0.1, value=0.0)
             submitted = st.form_submit_button("Lưu vào danh mục")
             if submitted and in_sym and in_qty > 0:
+                new_item = {
+                    "Mã CK": in_sym,
+                    "Số lượng CP": int(in_qty),
+                    "Giá vốn (Nghìn)": float(in_cost),
+                    "Cắt lỗ riêng (Nghìn)": float(in_sl),
+                }
                 updated = False
                 for h in st.session_state["personal_holdings"]:
                     if h["Mã CK"] == in_sym:
-                        h["Số lượng CP"] = int(in_qty)
-                        h["Giá vốn (Nghìn)"] = float(in_cost)
-                        h["Cắt lỗ riêng (Nghìn)"] = float(in_sl)
+                        h.update(new_item)
                         updated = True
                         break
                 if not updated:
-                    st.session_state["personal_holdings"].append({
-                        "Mã CK": in_sym,
-                        "Số lượng CP": int(in_qty),
-                        "Giá vốn (Nghìn)": float(in_cost),
-                        "Cắt lỗ riêng (Nghìn)": float(in_sl),
-                    })
-                st.success(f"Đã lưu mã {in_sym}.")
+                    st.session_state["personal_holdings"].append(new_item)
+                sb_upsert_holding(new_item)
+                st.success(f"Đã lưu mã {in_sym} vào danh mục & Supabase.")
                 st.rerun()
 
     edited_holdings = st.data_editor(
-        pd.DataFrame(st.session_state["personal_holdings"]),
+        pd.DataFrame(st.session_state["personal_holdings"])
+        if st.session_state["personal_holdings"]
+        else pd.DataFrame(columns=["Mã CK", "Số lượng CP", "Giá vốn (Nghìn)", "Cắt lỗ riêng (Nghìn)"]),
         num_rows="dynamic",
         use_container_width=True,
         hide_index=True,
         key="portfolio_editor",
     )
     if st.button("💾 Áp dụng thay đổi bảng danh mục"):
-        st.session_state["personal_holdings"] = edited_holdings.to_dict(orient="records")
+        records = edited_holdings.to_dict(orient="records")
+        st.session_state["personal_holdings"] = records
+        if sb_sync_all_holdings(records):
+            st.success("Đã đồng bộ toàn bộ danh mục lên Supabase!")
         st.rerun()
 
     if df_port_preview.empty:
@@ -1228,47 +1489,4 @@ with tab_chat:
     if top_col2.button("🛡️ Rà soát rủi ro danh mục nắm giữ", use_container_width=True):
         prompt_preset = (
             "Hãy rà soát danh mục đang nắm giữ hiện tại: mã nào có tỷ trọng hoặc mức lỗ chạm SL "
-            "vượt ngưỡng quản trị rủi ro thiết lập, và nên lưu ý điều gì?"
-        )
-    if top_col3.button("🗑️ Xóa chat", use_container_width=True):
-        st.session_state["chat_messages"] = [
-            {
-                "role": "assistant",
-                "content": "Đã xóa lịch sử hội thoại. Bạn cần phân tích thêm mã, ngành hay mức rủi ro nào?",
-            }
-        ]
-        st.rerun()
-
-    current_ctx = build_market_context_text(
-        selected_group=selected_group,
-        capital_vnd=capital_vnd,
-        max_risk_per_trade_pct=max_risk_per_trade_pct,
-        max_weight_pct=max_weight_pct,
-        atr_mult=atr_mult,
-        df_ranked=df_ranked,
-        df_port=df_port_preview,
-        picked_sym=sym_options[default_sym_idx] if sym_options else "",
-    )
-
-    for m in st.session_state["chat_messages"]:
-        with st.chat_message(m["role"]):
-            st.markdown(m["content"])
-
-    user_q = st.chat_input("Nhập câu hỏi về cổ phiếu, BCTC, cắt lỗ ATR hoặc quản trị vốn...")
-    final_q = user_q or prompt_preset
-
-    if final_q:
-        st.session_state["chat_messages"].append({"role": "user", "content": final_q})
-        with st.chat_message("user"):
-            st.markdown(final_q)
-
-        with st.chat_message("assistant"):
-            with st.spinner("Đang phân tích dữ liệu với Gemini..."):
-                reply = ask_gemini_chatbot(
-                    user_message=final_q,
-                    chat_history=st.session_state["chat_messages"][:-1],
-                    context_text=current_ctx,
-                )
-            st.markdown(reply)
-
-        st.session_state["chat_messages"].append({"role": "assistant", "content": reply})
+            "vượt ngưỡng quản trị rủi ro thiết lập,
